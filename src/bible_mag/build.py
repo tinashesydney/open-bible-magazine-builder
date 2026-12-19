@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from weasyprint import HTML
-
 from bible_mag.compliance import Report, assess
 from bible_mag.errors import ComplianceError
 from bible_mag.load import Project, load_project
 from bible_mag.render import render_html
+from bible_mag.renderers import Renderer, WeasyPrintRenderer
 
 
 def prepare(book_path: Path, *, skip_check: bool = False) -> tuple[Project, Report, str]:
@@ -33,8 +32,12 @@ def build_pdf(
     *,
     skip_check: bool = False,
     html_path: Path | None = None,
+    renderer: Renderer | None = None,
 ) -> Report:
-    """Write a print-ready A4 PDF. Returns the compliance report."""
+    """Write a print-ready A4 PDF. Returns the compliance report.
+
+    `renderer` defaults to :class:`bible_mag.renderers.WeasyPrintRenderer`.
+    """
 
     _project, report, document = prepare(book_path, skip_check=skip_check)
     output = Path(output)
@@ -43,5 +46,6 @@ def build_pdf(
         html_path = Path(html_path)
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(document, encoding="utf-8")
-    HTML(string=document, base_url=str(Path(book_path).resolve().parent)).write_pdf(str(output))
+    engine = renderer if renderer is not None else WeasyPrintRenderer()
+    engine.render(document, output, base_url=Path(book_path).resolve().parent)
     return report

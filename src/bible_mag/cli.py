@@ -11,8 +11,10 @@ from bible_mag import __version__
 from bible_mag.build import build_pdf
 from bible_mag.compliance import assess, format_report
 from bible_mag.errors import ComplianceError, ProjectError
+from bible_mag.export_epub import export_project_to_epub
 from bible_mag.export_osf import export_project_to_osf
 from bible_mag.load import load_project
+from bible_mag.renderers import RendererUnavailable, get_renderer
 from bible_mag.scaffold import init_project
 from bible_mag.themes import THEMES
 
@@ -24,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except ProjectError as exc:
+    except (ProjectError, RendererUnavailable) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "errors": [str(exc)], "warnings": []}, indent=2))
         else:
@@ -44,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bible-mag",
-        description="Turn Markdown Bible study notes into a magazine-style A4 PDF or OSF v1 study.",
+        description="Turn Markdown Bible study notes into a magazine-style A4 PDF, an EPUB 3 book, or an OSF v1 study.",
     )
     parser.add_argument("--version", action="version", version=f"bible-mag {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -61,11 +63,22 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--json", action="store_true", help="print the report as JSON")
     check.set_defaults(func=_cmd_check)
 
-    export = commands.add_parser("export", help="export a teaching book to Open Study Format (OSF v1)")
+    export = commands.add_parser("export", help="export a teaching book to OSF v1 JSON or EPUB 3")
     export.add_argument("book", type=Path, help="path to book.yaml")
-    export.add_argument("--format", choices=("osf",), default="osf", help="export format (default: osf)")
+    export.add_argument(
+        "--format",
+        choices=("osf", "epub"),
+        default="osf",
+        help="export format: osf (default) or epub",
+    )
     export.add_argument("--profile", default=None, help="optional publisher profile for OSF evidence")
-    export.add_argument("-o", "--output", type=Path, default=None, help="output file path (default: stdout)")
+    export.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="output path (OSF: this file, or stdout when omitted; EPUB: this file, or book.epub beside book.yaml)",
+    )
     export.set_defaults(func=_cmd_export)
 
     build = commands.add_parser("build", help="compile a book to a print-ready PDF")
@@ -78,6 +91,12 @@ def _parser() -> argparse.ArgumentParser:
         help="build even when verse-count, percentage, or copyright checks fail",
     )
     build.add_argument("--json", action="store_true", help="print the compliance report as JSON")
+    build.add_argument(
+        "--renderer",
+        choices=("weasyprint", "typst"),
+        default="weasyprint",
+        help="print backend (default: weasyprint; typst is optional)",
+    )
     build.set_defaults(func=_cmd_build)
     return parser
 
@@ -87,6 +106,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"Created {book}")
     print(f"  bible-mag check {book}")
     print(f"  bible-mag export {book} --format osf -o {args.directory / 'study.osf.json'}")
+    print(f"  bible-mag export {book} --format epub -o {args.directory / 'book.epub'}")
     print(f"  bible-mag build {book} -o {args.directory / 'book.pdf'}")
     return 0
 
@@ -101,7 +121,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    study = export_project_to_osf(load_project(args.book), profile=args.profile)
+    project = load_project(args.book)
+    if args.format == "epub":
+        output = args.output if args.output is not None else args.book.with_suffix(".epub")
+        export_project_to_epub(project, output)
+        print(f"Exported EPUB 3 to {output}")
+        return 0
+    study = export_project_to_osf(project, profile=args.profile)
     rendered = json.dumps(study, indent=2, ensure_ascii=False) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -113,7 +139,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
-    report = build_pdf(args.book, args.output, skip_check=args.skip_check, html_path=args.html)
+    report = build_pdf(
+        args.book,
+        args.output,
+        skip_check=args.skip_check,
+        html_path=args.html,
+        renderer=get_renderer(args.renderer),
+    )
     if args.json:
         payload = report.to_json()
         payload["output"] = str(args.output)

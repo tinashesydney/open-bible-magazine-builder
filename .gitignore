@@ -10,4 +10,5 @@ build/
 .venv/
 venv/
 *.pdf
+*.epub
 .DS_Store

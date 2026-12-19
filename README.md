@@ -4,15 +4,20 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Powered by scripture-verify](https://img.shields.io/badge/compliance-scripture--verify%20v2-1b5e4a.svg)](https://github.com/tinashesydney/scripture-verify)
 
-**Turn Markdown Bible study notes into magazine-style A4 teaching books (PDF) and validated Open Study Format (OSF v1) JSON.**
+**Turn Markdown Bible study notes into magazine-style A4 teaching books (PDF), EPUB 3, and validated Open Study Format (OSF v1) JSON.**
 
 ## Ecosystem (3-Repo Suite)
 
 | Repository | Role |
 | --- | --- |
 | **[scripture-verify](https://github.com/tinashesydney/scripture-verify)** | Core citation & publisher-rights linter and OSF v1 JSON Schema home |
-| **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler and OSF v1 exporter |
+| **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler, EPUB 3 exporter, and OSF v1 exporter |
 | **[covenant-explorer](https://github.com/tinashesydney/covenant-explorer)** | Interactive web workspace for any OSF v1 study |
+
+## What's New in v2.1
+
+- **Pure-MIT EPUB 3 export.** `bible-mag export book.yaml --format epub -o study.epub` writes an EPUB 3 reading edition with Python's `zipfile` module, so the export path stays under this project's MIT license. The first zip entry is the uncompressed `mimetype` file (`application/epub+zip`). The archive also contains `META-INF/container.xml`, `OEBPS/content.opf` (Dublin Core metadata, manifest, and spine), `OEBPS/nav.xhtml` (the EPUB 3 navigation document), `OEBPS/styles.css`, and one XHTML file per chapter. Chapter files include Scripture panels, Hebrew and Greek word cards, and takeaways.
+- **Renderer interface.** Print backends live in `bible_mag.renderers`. `Renderer` is the protocol. `WeasyPrintRenderer` is the default used by `bible-mag build`. `TypstRenderer` is optional: this package does not depend on Typst, and selecting `--renderer typst` without the Typst CLI or the `typst` Python package raises an install message. A default install keeps using WeasyPrint.
 
 ## What's New in v2.0
 
@@ -33,8 +38,42 @@ bible-mag check examples/covenant-blessing-sample/book.yaml --profile lockman-na
 # Export to Open Study Format (OSF v1) JSON for covenant-explorer
 bible-mag export examples/covenant-blessing-sample/book.yaml --format osf -o study.osf.json
 
-# Build a print-ready A4 PDF
+# Export an EPUB 3 book (stdlib zipfile, MIT)
+bible-mag export examples/covenant-blessing-sample/book.yaml --format epub -o covenant-blessing.epub
+
+# Build a print-ready A4 PDF (WeasyPrint by default)
 bible-mag build examples/covenant-blessing-sample/book.yaml -o covenant-blessing.pdf
+```
+
+## EPUB 3
+
+`--format` accepts `osf` (default) and `epub`.
+
+OSF JSON is written to `-o`, or to stdout when `-o` is omitted. EPUB is a zip archive, so it is written to `-o`, or to `book.epub` beside `book.yaml` when `-o` is omitted.
+
+```bash
+bible-mag export path/to/book.yaml --format epub
+# writes path/to/book.epub
+```
+
+The exporter is `src/bible_mag/export_epub.py`. It builds the Open Container Format archive with `zipfile` only.
+
+## Renderers
+
+`bible-mag build` calls `WeasyPrintRenderer` unless you pass `--renderer`.
+
+```python
+from bible_mag.renderers import get_renderer
+
+get_renderer()          # WeasyPrintRenderer
+get_renderer("typst")   # TypstRenderer
+```
+
+`TypstRenderer` looks for a `typst` executable, then for an importable `typst` package. When neither is present, `render` raises `RendererUnavailable` and tells you how to install Typst. Importing `bible_mag.renderers` does not import Typst, and `bible-mag build` without `--renderer typst` does not need it.
+
+```bash
+# Optional, after Typst itself is installed
+bible-mag build examples/covenant-blessing-sample/book.yaml -o covenant-blessing.pdf --renderer typst
 ```
 
 ## License
