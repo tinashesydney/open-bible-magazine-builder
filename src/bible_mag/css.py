@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from bible_mag.presets import PrintPreset, get_preset
 from bible_mag.themes import Theme
 
 FONT_DIR = Path(__file__).resolve().parent / "fonts"
@@ -53,9 +54,10 @@ def font_face_css() -> str:
     return "\n".join(rules)
 
 
-def build_css(theme: Theme, header: str, footer: str) -> str:
-    """Return the full document stylesheet for one resolved theme."""
+def build_css(theme: Theme, header: str, footer: str, *, preset: str | PrintPreset = "a4") -> str:
+    """Return the full document stylesheet for one resolved theme and page preset."""
 
+    page = preset if isinstance(preset, PrintPreset) else get_preset(preset)
     mapping = {
         "INK": theme.ink,
         "INK_DEEP": theme.ink_deep,
@@ -72,6 +74,18 @@ def build_css(theme: Theme, header: str, footer: str) -> str:
         "HEADER": theme.header,
         "RUNNING_HEADER": css_string(header),
         "RUNNING_FOOTER": css_string(footer),
+        "PAGE_SIZE": page.page_size,
+        "COVER_WIDTH": page.cover_width,
+        "COVER_HEIGHT": page.cover_height,
+        "MARGIN_TOP": page.margin_top,
+        "MARGIN_BOTTOM": page.margin_bottom,
+        "MARGIN_INNER": page.margin_inner,
+        "MARGIN_OUTER": page.margin_outer,
+        "BLEED_TOP": page.bleed_top,
+        "BLEED_BOTTOM": page.bleed_bottom,
+        "BLEED_OUTER": page.bleed_outer,
+        "BLEED_INNER": page.bleed_inner,
+        "BLEED_NOTE": page.note.replace("*/", ""),
     }
     css = _STYLESHEET
     for key, value in mapping.items():
@@ -91,9 +105,28 @@ def css_string(value: str) -> str:
 
 
 _STYLESHEET = """
+/* @@BLEED_NOTE@@ */
 @page {
-  size: A4;
-  margin: 16mm 16mm 18mm 16mm;
+  size: @@PAGE_SIZE@@;
+  margin-top: @@MARGIN_TOP@@;
+  margin-bottom: @@MARGIN_BOTTOM@@;
+  margin-left: @@MARGIN_INNER@@;
+  margin-right: @@MARGIN_OUTER@@;
+  bleed-top: @@BLEED_TOP@@;
+  bleed-bottom: @@BLEED_BOTTOM@@;
+  bleed-left: @@BLEED_INNER@@;
+  bleed-right: @@BLEED_OUTER@@;
+}
+@page :right {
+  margin-top: @@MARGIN_TOP@@;
+  margin-bottom: @@MARGIN_BOTTOM@@;
+  margin-left: @@MARGIN_INNER@@;
+  margin-right: @@MARGIN_OUTER@@;
+  bleed-top: @@BLEED_TOP@@;
+  bleed-bottom: @@BLEED_BOTTOM@@;
+  bleed-left: @@BLEED_INNER@@;
+  bleed-right: @@BLEED_OUTER@@;
+  @top-left { content: none; }
   @top-right {
     content: @@RUNNING_HEADER@@;
     font-family: "Montserrat", sans-serif;
@@ -118,20 +151,62 @@ _STYLESHEET = """
     color: @@INK@@;
   }
 }
+@page :left {
+  margin-top: @@MARGIN_TOP@@;
+  margin-bottom: @@MARGIN_BOTTOM@@;
+  margin-left: @@MARGIN_OUTER@@;
+  margin-right: @@MARGIN_INNER@@;
+  bleed-top: @@BLEED_TOP@@;
+  bleed-bottom: @@BLEED_BOTTOM@@;
+  bleed-left: @@BLEED_OUTER@@;
+  bleed-right: @@BLEED_INNER@@;
+  @top-right { content: none; }
+  @top-left {
+    content: @@RUNNING_HEADER@@;
+    font-family: "Montserrat", sans-serif;
+    font-weight: 500;
+    font-size: 7.4pt;
+    color: @@HEADER@@;
+    letter-spacing: 0.4px;
+  }
+  @bottom-right {
+    content: @@RUNNING_FOOTER@@;
+    font-family: "Montserrat", sans-serif;
+    font-weight: 500;
+    font-size: 7.4pt;
+    color: @@HEADER@@;
+    letter-spacing: 0.3px;
+  }
+  @bottom-left {
+    content: counter(page);
+    font-family: "Montserrat", sans-serif;
+    font-weight: 700;
+    font-size: 9pt;
+    color: @@INK@@;
+  }
+}
 @page cover {
+  size: @@COVER_WIDTH@@ @@COVER_HEIGHT@@;
   margin: 0;
+  bleed: 0;
+  @top-left { content: none; }
   @top-right { content: none; }
   @bottom-left { content: none; }
   @bottom-right { content: none; }
 }
 @page contents {
+  @top-left { content: none; }
   @top-right { content: none; }
   @bottom-left { content: none; }
   @bottom-right { content: none; }
 }
 @page opener {
-  size: A4;
-  margin: 16mm 16mm 18mm 16mm;
+  size: @@PAGE_SIZE@@;
+  margin-top: @@MARGIN_TOP@@;
+  margin-bottom: @@MARGIN_BOTTOM@@;
+  margin-left: @@MARGIN_INNER@@;
+  margin-right: @@MARGIN_OUTER@@;
+  @top-left { content: none; }
   @top-right { content: none; }
   @bottom-left {
     content: @@RUNNING_FOOTER@@;
@@ -164,8 +239,8 @@ body {
 section.coverpage {
   page: cover;
   position: relative;
-  width: 210mm;
-  height: 297mm;
+  width: @@COVER_WIDTH@@;
+  height: @@COVER_HEIGHT@@;
   overflow: hidden;
   background:
     radial-gradient(ellipse at 92% 8%, rgba(255, 255, 255, 0.10), transparent 42%),

@@ -5,11 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import re
+import uuid
+
 import yaml
 
 from bible_mag.blocks import Chapter, parse_chapter
 from bible_mag.errors import ProjectError
+from bible_mag.presets import PRESETS
 from bible_mag.themes import Theme, resolve_theme
+
+_BOOK_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$")
 
 
 @dataclass
@@ -39,6 +46,15 @@ class Book:
     reading_note: str = ""
     copyright: str = ""
     license: str = ""
+    book_id: str = ""
+    study_number: int = 1
+    identifier: str = ""
+    authors: list[str] = field(default_factory=list)
+    date: str = ""
+    cover: str = ""
+    preset: str = "a4"
+    profile: str = ""
+    conforms_to: str = ""
     scripture: ScripturePolicy = field(default_factory=ScripturePolicy)
     chapter_paths: list[Path] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -151,9 +167,23 @@ def _book_from_mapping(path: Path, raw: dict) -> Book:
         reading_note=_text(raw.get("reading_note")),
         copyright=_text(raw.get("copyright")),
         license=_text(raw.get("license")),
+        book_id=_book_id(raw.get("id"), errors),
+        study_number=_study_number(raw.get("study_number"), errors),
+        identifier=_identifier(raw.get("identifier"), errors),
+        authors=_authors(raw.get("authors")),
+        date=_date(raw.get("date"), errors),
+        cover=_text(raw.get("cover")),
+        preset=_preset(raw.get("preset"), errors),
+        profile=_text(raw.get("profile")),
+        conforms_to=_text(raw.get("conforms_to")),
         scripture=scripture,
         errors=errors,
     )
+    if book.cover:
+        cover_path = Path(book.cover)
+        absolute = cover_path if cover_path.is_absolute() else root / cover_path
+        if _escapes_book_root(cover_path, root) or not absolute.is_file():
+            errors.append(f"Cover image not found: {book.cover}")
     book.chapter_paths = _chapter_paths(raw.get("chapters"), errors)
     return book
 
@@ -227,6 +257,95 @@ def _display_path(chapter_path: Path, root: Path) -> Path:
         except ValueError:
             return chapter_path
     return chapter_path
+
+
+def _book_id(value, errors: list[str]) -> str:
+    text = _text(value)
+    if not text:
+        return ""
+    if not _BOOK_ID.fullmatch(text):
+        errors.append(
+            "id must be a lowercase slug (letters, digits, and hyphens) starting with a letter or digit."
+        )
+        return ""
+    return text
+
+
+def _study_number(value, errors: list[str]) -> int:
+    if value is None or value == "":
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        errors.append("study_number must be a positive integer.")
+        return 1
+    return value
+
+
+def _identifier(value, errors: list[str]) -> str:
+    text = _text(value)
+    if not text:
+        return ""
+    lowered = text.lower()
+    if lowered.startswith("urn:uuid:"):
+        try:
+            parsed = uuid.UUID(text.split(":", 2)[2])
+        except ValueError:
+            errors.append("identifier must be a urn:uuid:<v4> or an ISBN.")
+            return ""
+        if parsed.version != 4:
+            errors.append("identifier URN must be a version-4 UUID.")
+            return ""
+        return f"urn:uuid:{parsed}"
+    isbn_text = lowered[4:] if lowered.startswith("isbn:") else lowered
+    if lowered.startswith("urn:isbn:"):
+        isbn_text = lowered.split(":", 2)[2]
+    digits = re.sub(r"[-\s]", "", isbn_text)
+    if digits and digits[-1] in "0123456789x" and _isbn_ok(digits):
+        return "urn:isbn:" + digits.upper()
+    errors.append("identifier must be a urn:uuid:<v4> or an ISBN.")
+    return ""
+
+
+def _isbn_ok(digits: str) -> bool:
+    if len(digits) == 13 and digits.isdigit():
+        total = sum(int(char) * (1 if index % 2 == 0 else 3) for index, char in enumerate(digits[:12]))
+        check = (10 - (total % 10)) % 10
+        return check == int(digits[12])
+    if len(digits) == 10 and digits[:9].isdigit() and digits[9] in "0123456789x":
+        total = sum(int(char) * (10 - index) for index, char in enumerate(digits[:9]))
+        check = (11 - (total % 11)) % 11
+        expected = "X" if check == 10 else str(check)
+        return digits[9].upper() == expected
+    return False
+
+
+def _authors(value) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [str(value).strip()] if str(value).strip() else []
+
+
+def _date(value, errors: list[str]) -> str:
+    text = _text(value)
+    if not text:
+        return ""
+    if not _DATE.fullmatch(text):
+        errors.append("date must be an ISO date (YYYY-MM-DD) or a UTC timestamp.")
+        return ""
+    return text
+
+
+def _preset(value, errors: list[str]) -> str:
+    text = _text(value).lower() or "a4"
+    if text not in PRESETS:
+        choices = ", ".join(sorted(PRESETS))
+        errors.append(f"preset must be one of: {choices}.")
+        return "a4"
+    return text
 
 
 def _publisher(raw: dict) -> str:

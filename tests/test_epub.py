@@ -22,8 +22,8 @@ DC = "http://purl.org/dc/elements/1.1/"
 XHTML = "http://www.w3.org/1999/xhtml"
 
 
-def test_package_version_is_2_2_0():
-    assert __version__ == "2.2.0"
+def test_package_version_is_2_3_0():
+    assert __version__ == "2.3.0"
 
 
 def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):
@@ -108,7 +108,8 @@ def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):
         assert ".verse" in css
         assert ".word" in css
         assert ".takeaways" in css
-        assert "unicode-bidi: isolate" in css
+        assert "unicode-bidi" not in css
+        assert ".takeaways a" in css
         assert "page-break-inside: avoid" in css
 
         chapter_one = archive.read("OEBPS/chapter-01.xhtml").decode("utf-8")

@@ -12,19 +12,32 @@ from bible_mag.load import Project
 _BLOCK_NAMES = ("verse", "word-card", "rabbis", "teachers", "takeaways", "infographic")
 
 
-def _import_scripture_verify():
-    try:
-        from scripture_verify.compliance import check_compliance
-        from scripture_verify.models import ERROR, WARNING
-        from scripture_verify.profiles import get_profile
-        from scripture_verify.scripture import find_scripture_refs, scripture_findings
+# Quota findings are already turned into book errors from the measured counts.
+# SV504 is an advisory in the public diagnostic catalog. scripture-verify 2.2.0
+# stopped emitting it; 2.3.0 restores it. It is always a warning here.
+_QUOTA_CODES = {"SV501", "SV502", "SV503"}
+_ERROR = "error"
+_WARNING = "warning"
 
-        return check_compliance, get_profile, find_scripture_refs, scripture_findings, ERROR, WARNING
+
+def _import_scripture_verify():
+    """Import only the public ``scripture_verify`` package surface."""
+
+    try:
+        import scripture_verify
     except ImportError as exc:
         raise ProjectError(
             "scripture-verify>=2.0.0 is required for bible-mag check. "
             "Install it with: pip install scripture-verify"
         ) from exc
+    check_compliance = getattr(scripture_verify, "check_compliance", None)
+    get_profile = getattr(scripture_verify, "get_profile", None)
+    if check_compliance is None or get_profile is None:
+        raise ProjectError(
+            "scripture-verify>=2.0.0 is required for bible-mag check. "
+            "Install it with: pip install scripture-verify"
+        )
+    return check_compliance, get_profile
 
 
 @dataclass
@@ -129,7 +142,7 @@ def _collect_project_parts(project: Project) -> tuple[str, str, dict[str, int], 
 def assess(project: Project, *, profile: str | None = None) -> Report:
     """Delegate Scripture compliance and citation verification to scripture-verify."""
 
-    check_compliance, get_profile, find_scripture_refs, scripture_findings, ERROR, WARNING = _import_scripture_verify()
+    check_compliance, get_profile = _import_scripture_verify()
     book = project.book
     prose_doc, verse_doc, blocks, translations = _collect_project_parts(project)
 
@@ -162,8 +175,15 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
         require_copyright=False,
         profile=resolved_profile,
     )
-    # 3. Validate any Scripture references appearing inside prose for out-of-bounds errors (SV101/SV102)
-    prose_ref_findings = scripture_findings(find_scripture_refs(prose_doc), str(book.path))
+    # 3. Validate Scripture references inside prose (SV101/SV102) through the public checker.
+    sv_prose = check_compliance(
+        prose_doc,
+        str(book.path),
+        max_verses=999_999,
+        max_percent=100.0,
+        require_copyright=False,
+        profile=resolved_profile,
+    )
 
     errors = project.structural_errors[:]
     warnings: list[str] = []
@@ -199,19 +219,29 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
                 f"Scripture is {percent:.2f}% of the book, above the {max_percent:g}% cap."
             )
 
-    all_sv_findings = [*sv_quoted.findings, *prose_ref_findings]
+    all_sv_findings = [*sv_quoted.findings, *sv_prose.findings]
     seen_msgs: set[tuple[str, str]] = set()
     for finding in all_sv_findings:
-        if finding.code in {"SV501", "SV502", "SV503"}:
+        code = str(getattr(finding, "code", "") or "")
+        severity = str(getattr(finding, "severity", "") or "")
+        message = str(getattr(finding, "message", "") or "")
+        if code in _QUOTA_CODES:
             continue
-        key = (finding.code, finding.message)
+        if code == "SV504":
+            # The catalog level is warning on both 2.2.0 and 2.3.0. A build that
+            # emits SV504 as an error still must not fail the book.
+            severity = _WARNING
+            if not message:
+                message = "Selected publisher profile restricts AI/LLM usage and requires express licensing."
+        key = (code, message)
         if key in seen_msgs:
             continue
         seen_msgs.add(key)
-        if finding.severity == ERROR:
-            errors.append(f"[{finding.code}] {finding.message}")
-        elif finding.severity == WARNING:
-            warnings.append(f"[{finding.code}] {finding.message}")
+        line = f"[{code}] {message}" if code else message
+        if severity == _ERROR:
+            errors.append(line)
+        elif severity == _WARNING:
+            warnings.append(line)
 
     if notice and book.scripture.translation:
         if book.scripture.translation.lower() not in notice.lower():

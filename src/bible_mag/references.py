@@ -43,15 +43,33 @@ def expand_reference(citation: str) -> list[tuple[str, int, int]]:
     when a citation never names one.
     """
 
+    counts: list[tuple[str, int, int]] = []
+    for book, chapter, start, end in iter_ranges(citation):
+        if counts and counts[-1][0] == book and counts[-1][1] == chapter:
+            previous_book, previous_chapter, previous_count = counts[-1]
+            counts[-1] = (previous_book, previous_chapter, previous_count + (end - start + 1))
+        else:
+            counts.append((book, chapter, end - start + 1))
+    return counts
+
+
+def iter_ranges(citation: str) -> list[tuple[str, int, int, int]]:
+    """Return ``(book, chapter, start_verse, end_verse)`` for each range.
+
+    ``Genesis 12:1-3`` is one range. ``Genesis 12:1,3`` is two. A segment
+    that omits the book inherits the previous book.
+    """
+
     text = _prepare(citation)
     if not text:
         raise ReferenceError("Scripture reference is empty.")
 
     pos = 0
     book = ""
-    found: list[tuple[str, int, int]] = []
+    found: list[tuple[str, int, int, int]] = []
+    saw_segment = False
     while pos < len(text):
-        if found:
+        if saw_segment:
             separator = re.match(r"[\s,;]+", text[pos:])
             if separator is None:
                 raise ReferenceError(f"Could not parse scripture reference {citation!r}.")
@@ -64,8 +82,9 @@ def expand_reference(citation: str) -> list[tuple[str, int, int]]:
         if match.group("book"):
             book = re.sub(r"\s+", " ", match.group("book")).strip()
         chapter = int(match.group("chapter"))
-        verses = _count_verse_list(match.group("verses"), citation)
-        found.append((book, chapter, verses))
+        for start, end in _verse_ranges(match.group("verses"), citation):
+            found.append((book, chapter, start, end))
+        saw_segment = True
         pos = match.end()
 
     if not found:
@@ -81,8 +100,8 @@ def _prepare(citation: str) -> str:
     return text
 
 
-def _count_verse_list(spec: str, citation: str) -> int:
-    total = 0
+def _verse_ranges(spec: str, citation: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
     for bit in re.split(r"\s*,\s*", spec.strip()):
         match = _RANGE.fullmatch(bit.strip())
         if match is None:
@@ -93,7 +112,7 @@ def _count_verse_list(spec: str, citation: str) -> int:
             raise ReferenceError(
                 f"Verse range {bit.strip()!r} in {citation!r} is not ascending."
             )
-        total += end - start + 1
-    if total < 1:
+        ranges.append((start, end))
+    if not ranges:
         raise ReferenceError(f"Could not parse scripture reference {citation!r}.")
-    return total
+    return ranges

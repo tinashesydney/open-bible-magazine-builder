@@ -27,7 +27,11 @@ def test_assess_delegates_to_scripture_verify_with_profile():
     assert report.verse_limit == 500
     assert report.word_percent_limit == 25.0
     assert report.ok is True
-    assert any("SV504" in w for w in report.warnings)
+    # scripture-verify 2.2.0 omits SV504. 2.3.0 restores it as a warning.
+    # Either result is a pass; an SV504 error is not.
+    assert not any("SV504" in item for item in report.errors)
+    sv504 = [item for item in report.warnings if "SV504" in item]
+    assert all(item.startswith("[SV504]") for item in sv504)
 
 
 def test_assess_flags_invalid_scripture_reference_via_scripture_verify(tmp_path: Path):

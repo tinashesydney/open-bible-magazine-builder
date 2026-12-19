@@ -46,7 +46,14 @@ class WeasyPrintRenderer:
 
     name = "weasyprint"
 
-    def render(self, html: str, output: Path, *, base_url: Path | None = None) -> None:
+    def render(
+        self,
+        html: str,
+        output: Path,
+        *,
+        base_url: Path | None = None,
+        pdf_variant: str | None = None,
+    ) -> None:
         try:
             from weasyprint import HTML
         except ImportError as exc:
@@ -56,7 +63,20 @@ class WeasyPrintRenderer:
             ) from exc
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
-        HTML(string=html, base_url=None if base_url is None else str(base_url)).write_pdf(str(output))
+        options: dict = {}
+        if pdf_variant:
+            supported = supported_pdf_variants()
+            if pdf_variant not in supported:
+                known = ", ".join(sorted(supported)) or "none"
+                raise RendererUnavailable(
+                    f"PDF variant {pdf_variant!r} is not supported by this WeasyPrint build. "
+                    f"Supported variants: {known}."
+                )
+            options["pdf_variant"] = pdf_variant
+        HTML(string=html, base_url=None if base_url is None else str(base_url)).write_pdf(
+            str(output),
+            **options,
+        )
 
 
 class TypstRenderer:
@@ -72,8 +92,20 @@ class TypstRenderer:
     def available(self) -> bool:
         return typst_backend() is not None
 
-    def render(self, html: str, output: Path, *, base_url: Path | None = None) -> None:
+    def render(
+        self,
+        html: str,
+        output: Path,
+        *,
+        base_url: Path | None = None,
+        pdf_variant: str | None = None,
+    ) -> None:
         del base_url
+        if pdf_variant:
+            raise RendererUnavailable(
+                "PDF variants such as pdf/x-1a are a WeasyPrint option. "
+                "The Typst renderer does not emit PDF/X."
+            )
         backend = typst_backend()
         if backend is None:
             raise RendererUnavailable(TYPST_INSTALL_MESSAGE)
@@ -84,6 +116,20 @@ class TypstRenderer:
             _compile_typst_cli(source, output)
             return
         output.write_bytes(_compile_typst_package(source))
+
+
+def supported_pdf_variants() -> frozenset[str]:
+    """PDF variants the installed WeasyPrint can write.
+
+    Detection reads WeasyPrint's variant table, which is how ``pdf/x-1a``,
+    ``pdf/x-3``, and ``pdf/x-4`` are recognised on builds that include them.
+    """
+
+    try:
+        from weasyprint.pdf import VARIANTS
+    except Exception:
+        return frozenset()
+    return frozenset(str(name) for name in VARIANTS)
 
 
 def get_renderer(name: str | None = None) -> Renderer:
