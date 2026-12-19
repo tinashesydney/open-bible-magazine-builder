@@ -17,7 +17,7 @@ And he brought him forth abroad, and said, Look now toward heaven, and number th
 term: אָמַן
 transliteration: aman
 strongs: H539
-meaning: to be firm; here, to trust
+meaning: believe
 :::
 
 The verb in Genesis 15:6 is the causative of this root. Abram did not merely feel that the night was meaningful. He leaned his weight on what had been said. Later readers will argue, and should argue, about how a human trust and a divine reckoning sit in the same verse. The argument ought to start from the clause that is actually there: he trusted, and it was reckoned to him.

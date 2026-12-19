@@ -1,3 +1,3 @@
 """Open Bible Magazine Builder."""
 
-__version__ = "2.5.0"
+__version__ = "3.0.0"

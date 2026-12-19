@@ -15,7 +15,6 @@ def test_sample_html_contains_the_study_furniture():
         "Genesis 12:1-3",
         "lang=\"he\"",
         "dir=\"rtl\"",
-        "class=\"rabbi\"",
         "class=\"faith\"",
         "class=\"take\"",
         "class=\"infographic\"",

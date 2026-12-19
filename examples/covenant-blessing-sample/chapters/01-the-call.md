@@ -22,12 +22,12 @@ meaning: to bless
 term: בְּרָכָה
 transliteration: berakhah
 strongs: H1293
-meaning: blessing, present, gift
+meaning: blessing
 ---
 term: גּוֹי
 transliteration: goy
 strongs: H1471
-meaning: nation, people
+meaning: nation
 :::
 
 The three words sit inside one speech. The verb is the act. The noun is the thing the act leaves behind, a gift that can be carried. The third word refuses to let the gift stay private. A *goy* here is a people large enough to be seen. Later in Scripture the same noun can be used of Israel or of other nations. In this sentence it is the size of the promise: not a private windfall, a people.
@@ -42,7 +42,7 @@ caption: The speech walks in one direction. It does not stop at the name.
 - Sent | All the families of the earth
 :::
 
-:::rabbis
+:::teachers
 source: Study note on the Hebrew of Genesis 12:2
 
 Hebrew readers have long paused on two words in the middle of the speech: וְהְיֵה בְּרָכָה. The verb is an imperative of "to be." English translations often smooth the line into a prediction, and the prediction is true as far as it goes. God will bless. The form itself does something further. It hands the promise back as a task. Be a blessing. This panel is a note on that grammar. It is not a quotation, and it should not be recited as if a named sage had signed it.

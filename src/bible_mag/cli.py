@@ -221,7 +221,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         profile=args.profile or project.book.profile or None,
         allow_failing_evidence=args.allow_failing_evidence,
     )
-    hint = _next_command(args) if not report.ok else ""
+    publishable = report.allows_publication(allow_failing_evidence=args.allow_failing_evidence)
+    hint = _next_command(args) if not publishable else ""
     if args.json:
         payload = report.to_json()
         if hint:
@@ -231,7 +232,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(format_report(report))
         if hint:
             print(f"Next: {hint}", file=sys.stderr)
-    return 0 if report.ok else 1
+    return 0 if publishable else 1
 
 
 def _cmd_export(args: argparse.Namespace) -> int:

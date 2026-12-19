@@ -73,7 +73,7 @@ the verses you quoted, then ask whether the Scripture has become most of the boo
 term: λόγος
 transliteration: logos
 strongs: G3056
-meaning: word, message, reason, account
+meaning: word
 :::
 
 :::infographic chain
@@ -113,7 +113,7 @@ it are original to this scaffold. Replace them.
 __PSALM__
 :::
 
-:::rabbis
+:::teachers
 source: Study note, not a quotation
 Readers in the Jewish tradition often linger on the shepherd image as care that
 is practical: food, water, a place to lie down. This box is for that kind of
@@ -166,6 +166,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -176,7 +178,9 @@ jobs:
             libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b \\
             libffi-dev libjpeg-dev shared-mime-info
       - name: Install bible-mag
-        run: python -m pip install open-bible-magazine
+        run: |
+          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@0f5b9324629606a9fec6e2a20cd8514b2bc57f96"
+          python -m pip install "open-bible-magazine @ git+https://github.com/tinashesydney/open-bible-magazine-builder.git"
       - name: Check the book
         run: bible-mag check book.yaml
 """
@@ -237,9 +241,16 @@ def _sample_chapters(translation: str) -> tuple[str, str]:
         john, psalm = _JOHN_KJV, _PSALM_KJV
         note = "The quotation is public domain."
     else:
-        john = f"Replace this sentence with the {label} text of John 1:1-3."
-        psalm = f"Replace this sentence with the {label} text of Psalm 23:1-2."
-        note = f"Replace the sample quotation with {label} wording you have permission to print."
+        # Instructions stay outside the verse block. An empty quotation is a
+        # structural error, so check, PDF, EPUB, and OSF all refuse the scaffold
+        # until the author supplies the text. WEB has no bundled sample either.
+        john = ""
+        psalm = ""
+        note = (
+            f"This scaffold is not ready to publish. {label} text is not bundled. "
+            "Write the quotation you have permission to print inside each verse block, "
+            "then replace the copyright notice. This file does not assert that permission."
+        )
     tokens = {
         "__TRANSLATION__": label,
         "__JOHN__": john,
@@ -285,15 +296,16 @@ def init_project(
     book_translation = (translation or "KJV").strip() or "KJV"
     book_preset = (preset or "a4").strip() or "a4"
     book_profile = (profile or "").strip()
-    if book_translation.upper() in {"KJV", "ASV", "WEB"}:
+    if book_translation.upper() in {"KJV", "ASV"}:
         copyright_notice = (
             f"Scripture quotations marked {book_translation} are from the {book_translation}, "
             "which is in the public domain."
         )
     else:
         copyright_notice = (
-            f"Scripture quotations marked {book_translation} are included under the "
-            f"permission terms for {book_translation}."
+            f"This scaffold does not include {book_translation} text and does not "
+            f"assert permission to quote it. Replace this notice with the publisher's "
+            f"required statement when you add quotations."
         )
     book = directory / "book.yaml"
     book.write_text(
