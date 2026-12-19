@@ -1,0 +1,34 @@
+title: Covenant Blessing
+subtitle: How a promise becomes a way of walking
+series: Open Bible Studies
+edition: Sample Edition
+byline: A sample teaching book
+publisher: Open Bible Magazine
+theme: navy-gold
+language: en
+header: Covenant Blessing
+footer: Open Bible Studies · Covenant Blessing
+cover_note: |
+  Public-domain Scripture
+  American Standard Version and King James Version
+scripture:
+  translation: ASV
+  verse_limit: 1000
+  word_percent_limit: 50
+  copyright_notice: |
+    Scripture quotations marked ASV are from the American Standard Version (1901),
+    which is in the public domain. Scripture quotations marked KJV are from the
+    King James Version, which is in the public domain.
+copyright: |
+  This sample is part of Open Bible Magazine and is released under the MIT License.
+  The teaching prose is original to the project. The Scripture it quotes is in the public domain.
+reading_note: |
+  Cream panels are the biblical text. Word cards pause on Hebrew and Greek.
+  The scroll-coloured panels are study notes on commentarial questions, written
+  for this book and not presented as quotations. Navy panels are teaching notes.
+  A takeaways box closes the thought you are meant to carry.
+chapters:
+  - chapters/01-the-call.md
+  - chapters/02-the-stars.md
+  - chapters/03-the-sending.md
+  - chapters/04-the-peace.md
