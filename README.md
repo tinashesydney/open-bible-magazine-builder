@@ -14,6 +14,12 @@
 | **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler, EPUB 3 exporter, and OSF v1 exporter |
 | **[covenant-explorer](https://github.com/tinashesydney/covenant-explorer)** | Interactive web workspace for any OSF v1 study |
 
+## What's New in v2.2
+
+- **Honest OSF evidence.** Strong's fields must be a whole identifier. A Greek word with no number is not saved as Hebrew `H1`, and `G3056x` is not repaired into `G3056`. Lexical evidence comes from scripture-verify (`SV304` and malformed-number errors). Dimensions that were not checked stay `not_checked`. `rights.license` is the `license` value in `book.yaml`. Every translation actually quoted is listed in `sources`.
+- **One preflight for every format.** `bible-mag build`, `--format osf`, and `--format epub` all stop on a missing chapter, an unclosed directive, or any other structural error, and they leave an existing output file in place. Finished files are swapped in with `os.replace` only after the new file is complete.
+- **EPUB reading and print fixes.** A relative link such as `[Next](two.md#grace)` becomes `chapter-02.xhtml#grace`, and a missing target is rejected. Ancient Greek is marked `lang="grc"`. The package document carries EPUB accessibility metadata. Prose loses `<script>`, `<iframe>`, `<object>`, and `<link>` tags. Print CSS isolates bidirectional text and keeps `.verse` and `.word` from splitting across pages.
+
 ## What's New in v2.1
 
 - **Pure-MIT EPUB 3 export.** `bible-mag export book.yaml --format epub -o study.epub` writes an EPUB 3 reading edition with Python's `zipfile` module, so the export path stays under this project's MIT license. The first zip entry is the uncompressed `mimetype` file (`application/epub+zip`). The archive also contains `META-INF/container.xml`, `OEBPS/content.opf` (Dublin Core metadata, manifest, and spine), `OEBPS/nav.xhtml` (the EPUB 3 navigation document), `OEBPS/styles.css`, and one XHTML file per chapter. Chapter files include Scripture panels, Hebrew and Greek word cards, and takeaways.

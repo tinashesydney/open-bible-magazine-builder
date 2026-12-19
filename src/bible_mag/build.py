@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from bible_mag.compliance import Report, assess
-from bible_mag.errors import ComplianceError
+from bible_mag.compliance import Report
 from bible_mag.load import Project, load_project
+from bible_mag.preflight import atomic_publish, preflight
 from bible_mag.render import render_html
 from bible_mag.renderers import Renderer, WeasyPrintRenderer
 
@@ -20,9 +20,7 @@ def prepare(book_path: Path, *, skip_check: bool = False) -> tuple[Project, Repo
     """
 
     project = load_project(book_path)
-    report = assess(project)
-    if project.structural_errors or (not report.ok and not skip_check):
-        raise ComplianceError(report)
+    report = preflight(project, skip_check=skip_check)
     return project, report, render_html(project)
 
 
@@ -41,11 +39,12 @@ def build_pdf(
 
     _project, report, document = prepare(book_path, skip_check=skip_check)
     output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if html_path is not None:
-        html_path = Path(html_path)
-        html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(document, encoding="utf-8")
     engine = renderer if renderer is not None else WeasyPrintRenderer()
-    engine.render(document, output, base_url=Path(book_path).resolve().parent)
+    base_url = Path(book_path).resolve().parent
+    atomic_publish(output, lambda temporary: engine.render(document, temporary, base_url=base_url))
+    if html_path is not None:
+        atomic_publish(
+            Path(html_path),
+            lambda temporary: temporary.write_text(document, encoding="utf-8"),
+        )
     return report

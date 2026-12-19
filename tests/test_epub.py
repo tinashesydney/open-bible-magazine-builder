@@ -11,7 +11,7 @@ import pytest
 
 from bible_mag import __version__
 from bible_mag.cli import main
-from bible_mag.errors import ProjectError
+from bible_mag.errors import ComplianceError
 from bible_mag.export_epub import export_project_to_epub
 from bible_mag.load import load_project
 
@@ -22,8 +22,8 @@ DC = "http://purl.org/dc/elements/1.1/"
 XHTML = "http://www.w3.org/1999/xhtml"
 
 
-def test_package_version_is_2_1_0():
-    assert __version__ == "2.1.0"
+def test_package_version_is_2_2_0():
+    assert __version__ == "2.2.0"
 
 
 def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):
@@ -76,6 +76,10 @@ def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):
         assert identifier is not None and identifier.text.startswith("urn:uuid:")
         modified = [element for element in metadata if element.attrib.get("property") == "dcterms:modified"]
         assert modified and modified[0].text.endswith("Z")
+        properties = [element.attrib.get("property") for element in metadata]
+        assert "schema:accessMode" in properties
+        assert "schema:accessibilityFeature" in properties
+        assert "schema:accessibilityHazard" in properties
 
         manifest = package.find(f"{{{OPF}}}manifest")
         spine = package.find(f"{{{OPF}}}spine")
@@ -104,6 +108,8 @@ def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):
         assert ".verse" in css
         assert ".word" in css
         assert ".takeaways" in css
+        assert "unicode-bidi: isolate" in css
+        assert "page-break-inside: avoid" in css
 
         chapter_one = archive.read("OEBPS/chapter-01.xhtml").decode("utf-8")
         assert "Genesis 12:1-3" in chapter_one
@@ -119,7 +125,8 @@ def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):
 
         greek = archive.read("OEBPS/chapter-03.xhtml").decode("utf-8") + archive.read("OEBPS/chapter-04.xhtml").decode("utf-8")
         assert "εὐλογέω" in greek
-        assert 'lang="el"' in greek
+        assert 'lang="grc"' in greek
+        assert 'lang="el"' not in greek
 
 
 def test_epub_escapes_markup_and_round_trips_panels(tmp_path: Path):
@@ -189,9 +196,11 @@ def test_epub_defaults_beside_the_book(tmp_path: Path, capsys):
 
 def test_epub_requires_chapters(tmp_path: Path):
     book = write_book(tmp_path, {})
-    with pytest.raises(ProjectError, match="no chapters"):
-        export_project_to_epub(load_project(book), tmp_path / "empty.epub")
-    assert not (tmp_path / "empty.epub").exists()
+    output = tmp_path / "empty.epub"
+    with pytest.raises(ComplianceError) as caught:
+        export_project_to_epub(load_project(book), output)
+    assert any("chapter" in error.lower() for error in caught.value.report.errors)
+    assert not output.exists()
 
 
 def test_exporter_uses_the_stdlib_zipfile():

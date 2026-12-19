@@ -11,6 +11,7 @@ from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
 from bible_mag.css import build_css
 from bible_mag.infographics import render_infographic
 from bible_mag.load import Project
+from bible_mag.sanitize import strip_unsafe_html
 from bible_mag.themes import NAVY_GOLD
 
 _MD = markdown.Markdown(extensions=["extra", "sane_lists", "smarty", "tables"])
@@ -55,11 +56,11 @@ def render_html(project: Project) -> str:
 def render_markdown(text: str) -> str:
     """Convert a Markdown fragment to HTML."""
 
-    stripped = text.strip()
+    stripped = strip_unsafe_html(text).strip()
     if not stripped:
         return ""
     _MD.reset()
-    rendered = _MD.convert(stripped)
+    rendered = strip_unsafe_html(_MD.convert(stripped))
     return _wrap_scripts(rendered)
 
 
@@ -195,11 +196,12 @@ def _cards(group: WordCards) -> str:
     cards = []
     for card in group.cards:
         lang = card.language if card.language in ("he", "el") else "en"
+        html_lang = "grc" if lang == "el" else lang
         translit = f'<div class="tr">{html.escape(card.transliteration)}</div>' if card.transliteration else ""
         strongs = f'<div class="st">{html.escape(card.strongs)}</div>' if card.strongs else ""
         cards.append(
             '<div class="word">'
-            f'<div class="orig {lang}" lang="{lang}" dir="{"rtl" if lang == "he" else "ltr"}">'
+            f'<div class="orig {lang}" lang="{html_lang}" dir="{"rtl" if lang == "he" else "ltr"}">'
             f"{html.escape(card.term)}</div>"
             f"{translit}{strongs}"
             f'<div class="mn">{html.escape(card.meaning)}</div>'
@@ -290,6 +292,6 @@ def _wrap_scripts(html_text: str) -> str:
             out.append(part)
         else:
             wrapped = _HEBREW.sub(lambda match: f'<span lang="he" dir="rtl">{match.group(0)}</span>', part)
-            wrapped = _GREEK.sub(lambda match: f'<span lang="el">{match.group(0)}</span>', wrapped)
+            wrapped = _GREEK.sub(lambda match: f'<span lang="grc">{match.group(0)}</span>', wrapped)
             out.append(wrapped)
     return "".join(out)

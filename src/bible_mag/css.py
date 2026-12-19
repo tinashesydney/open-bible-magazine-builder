@@ -462,6 +462,19 @@ p { margin: 0 0 2.2mm; }
 
 a { color: @@INK@@; }
 
+[dir="rtl"],
+bdi,
+span[lang="he"],
+span[lang="grc"],
+span[lang="el"] {
+  unicode-bidi: isolate;
+}
+.verse,
+.word {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
 div.verse {
   background: @@CREAM@@;
   border-left: 5px solid @@ACCENT@@;
@@ -671,8 +684,13 @@ code {
 span[lang="he"] {
   font-family: "Noto Serif Hebrew", serif;
   direction: rtl;
+  unicode-bidi: isolate;
 }
-span[lang="el"] { font-family: "Noto Serif", serif; }
+span[lang="el"],
+span[lang="grc"] {
+  font-family: "Noto Serif", serif;
+  unicode-bidi: isolate;
+}
 
 div.rabbi {
   background: @@RABBI_BG@@;
