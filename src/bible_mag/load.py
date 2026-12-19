@@ -38,6 +38,7 @@ class Book:
     cover_note: str = ""
     reading_note: str = ""
     copyright: str = ""
+    license: str = ""
     scripture: ScripturePolicy = field(default_factory=ScripturePolicy)
     chapter_paths: list[Path] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -81,6 +82,11 @@ def load_project(path: Path) -> Project:
     for number, chapter_path in enumerate(book.chapter_paths, start=1):
         absolute = chapter_path if chapter_path.is_absolute() else book.root / chapter_path
         display = _display_path(chapter_path, book.root)
+        if _escapes_book_root(chapter_path, book.root):
+            book.errors.append(
+                f"Chapter path escapes the book directory: {chapter_path.as_posix()}"
+            )
+            continue
         if not absolute.is_file():
             book.errors.append(f"Chapter file not found: {display.as_posix()}")
             continue
@@ -144,6 +150,7 @@ def _book_from_mapping(path: Path, raw: dict) -> Book:
         cover_note=_text(raw.get("cover_note")),
         reading_note=_text(raw.get("reading_note")),
         copyright=_text(raw.get("copyright")),
+        license=_text(raw.get("license")),
         scripture=scripture,
         errors=errors,
     )
@@ -195,6 +202,22 @@ def _default_footer(series: str, title: str) -> str:
     if series and title:
         return f"{series} · {title}"
     return series or title
+
+
+def _escapes_book_root(chapter_path: Path, root: Path) -> bool:
+    """True when `chapter_path` resolves outside the book directory."""
+
+    root_resolved = root.resolve()
+    candidate = chapter_path if chapter_path.is_absolute() else root / chapter_path
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return True
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        return True
+    return False
 
 
 def _display_path(chapter_path: Path, root: Path) -> Path:

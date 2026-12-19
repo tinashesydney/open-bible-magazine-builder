@@ -11,14 +11,17 @@ from __future__ import annotations
 import re
 import uuid
 import zipfile
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape, quoteattr
 
 from bible_mag import __version__
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
 from bible_mag.errors import ProjectError
 from bible_mag.load import Project
+from bible_mag.preflight import atomic_publish, preflight
+from bible_mag.sanitize import strip_unsafe_html
 from bible_mag.themes import NAVY_GOLD, Theme
 
 _XHTML_NS = "http://www.w3.org/1999/xhtml"
@@ -34,6 +37,7 @@ _GREEK = re.compile(
     r"[\u0370-\u03FF\u1F00-\u1FFF](?:[\u0370-\u03FF\u1F00-\u1FFF\s]*[\u0370-\u03FF\u1F00-\u1FFF])?"
 )
 _HEADING = re.compile(r"^(#{1,3})\s+(?!#)(.+?)\s*#*\s*$")
+_FENCE = re.compile(r"^[ ]{0,3}```")
 _BULLET = re.compile(r"^\s*[-*]\s+(.*\S)\s*$")
 _TOKEN = re.compile(
     r"("
@@ -48,21 +52,184 @@ _TOKEN = re.compile(
 _EPUB_UUID_URL = "https://github.com/tinashesydney/open-bible-magazine-builder/epub/"
 
 
-def export_project_to_epub(project: Project, output: Path) -> Path:
+@dataclass
+class _ChapterTarget:
+    filename: str
+    rel: str
+    title: str
+    anchor_ids: list[str] = field(default_factory=list)
+
+    @property
+    def anchors(self) -> set[str]:
+        return set(self.anchor_ids)
+
+
+@dataclass
+class _LinkIndex:
+    chapters: list[_ChapterTarget]
+
+    def __post_init__(self) -> None:
+        self.by_rel = {chapter.rel: chapter for chapter in self.chapters}
+
+    def rewrite(self, current: _ChapterTarget, href: str) -> str | None:
+        """Return an EPUB href, None to leave the token as text, or raise."""
+
+        stripped = href.strip()
+        lowered = stripped.lower()
+        if lowered.startswith(("http://", "https://", "mailto:")):
+            return stripped if _safe_href(stripped) else None
+        if re.match(r"^[a-z][a-z0-9+.-]*:", lowered):
+            return None
+        if any(char in stripped for char in (' ', '"', "'", "<", ">", "\\")):
+            raise ProjectError(
+                f"{current.rel}: internal link {href!r} contains characters that are not allowed in a target."
+            )
+        path_part, _, fragment = stripped.partition("#")
+        fragment = fragment.strip()
+        if any(sep in fragment for sep in ("#", "?", "/")):
+            raise ProjectError(f"{current.rel}: internal link {href!r} is not a chapter heading.")
+        target = current if path_part in {"", ".", current.filename} else self.lookup(current, path_part)
+        if target is None:
+            raise ProjectError(
+                f"{current.rel}: internal link {href!r} does not match a chapter in this book."
+            )
+        if fragment and fragment not in target.anchors:
+            raise ProjectError(
+                f"{current.rel}: internal link {href!r} has no heading {fragment!r} in {target.rel}."
+            )
+        if fragment:
+            return f"{target.filename}#{fragment}"
+        return target.filename
+
+    def lookup(self, current: _ChapterTarget, path_part: str) -> _ChapterTarget | None:
+        raw = path_part.split("?", 1)[0].split("#", 1)[0]
+        if not raw:
+            return current
+        current_dir = PurePosixPath(current.rel).parent
+        relative = _posix_norm(PurePosixPath(current_dir, raw))
+        if relative in self.by_rel:
+            return self.by_rel[relative]
+        rooted = _posix_norm(PurePosixPath(raw))
+        if rooted in self.by_rel:
+            return self.by_rel[rooted]
+        name = PurePosixPath(raw).name
+        matches = [
+            chapter
+            for chapter in self.chapters
+            if PurePosixPath(chapter.rel).name == name or chapter.filename == name
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+
+def _posix_norm(path: PurePosixPath) -> str:
+    parts: list[str] = []
+    for part in path.parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            else:
+                parts.append("..")
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _slug_heading(text: str) -> str:
+    folded = text.replace("’", "'").replace("'", "")
+    slug = re.sub(r"[^a-z0-9]+", "-", folded.lower()).strip("-")
+    return slug or "section"
+
+
+def _unique_heading_id(text: str, used: set[str]) -> str:
+    slug = _slug_heading(text)
+    if slug not in used:
+        used.add(slug)
+        return slug
+    number = 2
+    while f"{slug}-{number}" in used:
+        number += 1
+    ident = f"{slug}-{number}"
+    used.add(ident)
+    return ident
+
+
+def heading_titles(markdown: str) -> list[str]:
+    """Return heading texts in the order `prose_to_xhtml` will emit them."""
+
+    titles: list[str] = []
+    in_code = False
+    for line in strip_unsafe_html(markdown or "").splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        match = _HEADING.match(line)
+        if match:
+            titles.append(match.group(2).strip())
+    return titles
+
+
+def _prose_sources(chapter) -> list[str]:
+    sources: list[str] = []
+    for block in chapter.blocks:
+        if isinstance(block, Prose):
+            sources.append(block.markdown)
+        elif isinstance(block, Verse):
+            sources.append(block.text)
+        elif isinstance(block, Note):
+            sources.append(block.body)
+    return sources
+
+
+def _link_index(project: Project) -> _LinkIndex:
+    chapters: list[_ChapterTarget] = []
+    for index, chapter in enumerate(project.chapters, start=1):
+        used: set[str] = set()
+        anchor_ids: list[str] = []
+        for source in _prose_sources(chapter):
+            for title in heading_titles(source):
+                anchor_ids.append(_unique_heading_id(title, used))
+        chapters.append(
+            _ChapterTarget(
+                filename=f"chapter-{index:02d}.xhtml",
+                rel=chapter.path.as_posix(),
+                title=chapter.title or f"Chapter {index}",
+                anchor_ids=anchor_ids,
+            )
+        )
+    return _LinkIndex(chapters)
+
+
+def export_project_to_epub(
+    project: Project,
+    output: Path,
+    *,
+    profile: str | None = None,
+    skip_check: bool = False,
+) -> Path:
     """Write an EPUB 3 archive for `project`. Returns the output path."""
 
+    preflight(project, profile=profile, skip_check=skip_check)
     if not project.chapters:
         raise ProjectError("Cannot export EPUB 3: the book has no chapters.")
 
     output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-
     language = project.book.language or "en"
+    index = _link_index(project)
     chapters: list[tuple[str, str, str]] = []
-    for index, chapter in enumerate(project.chapters, start=1):
-        filename = f"chapter-{index:02d}.xhtml"
-        title = chapter.title or f"Chapter {index}"
-        chapters.append((filename, title, _chapter_document(chapter, index, language)))
+    for number, (chapter, target) in enumerate(zip(project.chapters, index.chapters), start=1):
+        chapters.append(
+            (
+                target.filename,
+                target.title,
+                _chapter_document(chapter, number, language, target, index),
+            )
+        )
 
     nav_name = "nav.xhtml"
     css_name = "styles.css"
@@ -79,15 +246,13 @@ def export_project_to_epub(project: Project, output: Path) -> Path:
         chapters=[(name, title) for name, title, _doc in chapters],
     ).encode("utf-8")
 
-    _write_epub(
-        output,
-        [
-            ("mimetype", b"application/epub+zip", zipfile.ZIP_STORED),
-            ("META-INF/container.xml", _container_document().encode("utf-8"), zipfile.ZIP_DEFLATED),
-            (f"OEBPS/{opf_name}", opf, zipfile.ZIP_DEFLATED),
-            *[(name, data, zipfile.ZIP_DEFLATED) for name, data in files],
-        ],
-    )
+    entries = [
+        ("mimetype", b"application/epub+zip", zipfile.ZIP_STORED),
+        ("META-INF/container.xml", _container_document().encode("utf-8"), zipfile.ZIP_DEFLATED),
+        (f"OEBPS/{opf_name}", opf, zipfile.ZIP_DEFLATED),
+        *[(name, data, zipfile.ZIP_DEFLATED) for name, data in files],
+    ]
+    atomic_publish(output, lambda temporary: _write_epub(temporary, entries))
     return output
 
 
@@ -154,6 +319,21 @@ def _package_document(
         metadata.append(f'<meta property="belongs-to-collection" id="series">{escape(book.series)}</meta>')
     metadata.append(
         f'<meta property="schema:generator">open-bible-magazine {escape(__version__)}</meta>'
+    )
+    metadata.extend(
+        [
+            '<meta property="schema:accessMode">textual</meta>',
+            '<meta property="schema:accessModeSufficient">textual</meta>',
+            '<meta property="schema:accessibilityFeature">structuralNavigation</meta>',
+            '<meta property="schema:accessibilityFeature">tableOfContents</meta>',
+            '<meta property="schema:accessibilityFeature">readingOrder</meta>',
+            '<meta property="schema:accessibilityHazard">none</meta>',
+            (
+                '<meta property="schema:accessibilitySummary">'
+                "Structured textual study with a table of contents, reading order, and chapter navigation."
+                "</meta>"
+            ),
+        ]
     )
 
     manifest = [
@@ -234,10 +414,15 @@ def _nav_document(project: Project, chapters: list[tuple[str, str]]) -> str:
     return _xhtml_document(f"{book.title} — Contents" if book.title else "Contents", book.language, body)
 
 
-def _chapter_document(chapter, index: int, language: str) -> str:
+def _chapter_document(chapter, index: int, language: str, target: _ChapterTarget, index_map: _LinkIndex) -> str:
     chunks: list[str] = []
+    anchors = list(target.anchor_ids)
+
+    def resolve_link(href: str) -> str | None:
+        return index_map.rewrite(target, href)
+
     for block in chapter.blocks:
-        rendered = _render_block(block)
+        rendered = _render_block(block, anchors=anchors, resolve_link=resolve_link)
         if rendered:
             chunks.append(rendered)
     deck = f'<p class="deck">{escape(chapter.deck)}</p>' if chapter.deck else ""
@@ -255,27 +440,29 @@ def _chapter_document(chapter, index: int, language: str) -> str:
     return _xhtml_document(title, language, body)
 
 
-def _render_block(block) -> str:
+def _render_block(block, *, anchors: list[str], resolve_link) -> str:
     if isinstance(block, Prose):
-        return prose_to_xhtml(block.markdown)
+        return prose_to_xhtml(block.markdown, anchors=anchors, resolve_link=resolve_link)
     if isinstance(block, Verse):
-        return _verse(block)
+        return _verse(block, anchors=anchors, resolve_link=resolve_link)
     if isinstance(block, WordCards):
         return _word_cards(block)
     if isinstance(block, Takeaways):
-        return _takeaways(block)
+        return _takeaways(block, resolve_link=resolve_link)
     if isinstance(block, Note):
-        return _note(block)
+        return _note(block, anchors=anchors, resolve_link=resolve_link)
     if isinstance(block, Graphic):
         return _graphic(block)
     return ""
 
 
-def _verse(block: Verse) -> str:
+def _verse(block: Verse, *, anchors: list[str], resolve_link) -> str:
     label = block.reference
     if block.translation:
         label = f"{label} · {block.translation}"
-    body = prose_to_xhtml(block.text) or f"<p>{inline(block.text)}</p>"
+    body = prose_to_xhtml(block.text, anchors=anchors, resolve_link=resolve_link) or (
+        f"<p>{inline(block.text, resolve_link=resolve_link)}</p>"
+    )
     return (
         '<section class="verse" epub:type="epigraph">'
         f'<p class="vref">{escape(label)}</p>'
@@ -288,12 +475,13 @@ def _word_cards(group: WordCards) -> str:
     cards: list[str] = []
     for card in group.cards:
         lang = card.language if card.language in ("he", "el") else "en"
+        html_lang = "grc" if lang == "el" else lang
         direction = "rtl" if lang == "he" else "ltr"
         translit = f'<p class="tr">{escape(card.transliteration)}</p>' if card.transliteration else ""
         strongs = f'<p class="st">{escape(card.strongs)}</p>' if card.strongs else ""
         cards.append(
             '<article class="word">'
-            f'<p class="orig" lang="{lang}" dir="{direction}">{escape(card.term)}</p>'
+            f'<p class="orig" xml:lang="{html_lang}" lang="{html_lang}" dir="{direction}">{escape(card.term)}</p>'
             f"{translit}{strongs}"
             f'<p class="mn">{escape(card.meaning)}</p>'
             "</article>"
@@ -301,8 +489,8 @@ def _word_cards(group: WordCards) -> str:
     return f'<section class="words">{"".join(cards)}</section>'
 
 
-def _takeaways(block: Takeaways) -> str:
-    items = "".join(f"<li>{inline(item)}</li>" for item in block.items)
+def _takeaways(block: Takeaways, *, resolve_link) -> str:
+    items = "".join(f"<li>{inline(item, resolve_link=resolve_link)}</li>" for item in block.items)
     return (
         '<section class="takeaways">'
         f"<h2>{escape(block.heading)}</h2>"
@@ -311,10 +499,10 @@ def _takeaways(block: Takeaways) -> str:
     )
 
 
-def _note(block: Note) -> str:
+def _note(block: Note, *, anchors: list[str], resolve_link) -> str:
     kind = "rabbis" if block.kind == "rabbis" else "teachers"
     source = f'<p class="source">{escape(block.source)}</p>' if block.source else ""
-    body = prose_to_xhtml(block.body)
+    body = prose_to_xhtml(block.body, anchors=anchors, resolve_link=resolve_link)
     return (
         f'<aside class="note {kind}">'
         f"<h2>{escape(block.heading)}</h2>"
@@ -342,35 +530,49 @@ def _graphic(block: Graphic) -> str:
     )
 
 
-def prose_to_xhtml(markdown: str) -> str:
+def prose_to_xhtml(markdown: str, *, anchors: list[str] | None = None, resolve_link=None) -> str:
     """Convert a Markdown fragment to a well-formed XHTML fragment."""
 
-    if not markdown or not markdown.strip():
+    markdown = strip_unsafe_html(markdown or "")
+    if not markdown.strip():
         return ""
     parts: list[str] = []
     paragraph: list[str] = []
     bullets: list[str] = []
+    in_code = False
 
     def flush_paragraph() -> None:
         if paragraph:
-            parts.append(f"<p>{inline(' '.join(paragraph))}</p>")
+            parts.append(f"<p>{inline(' '.join(paragraph), resolve_link=resolve_link)}</p>")
             paragraph.clear()
 
     def flush_bullets() -> None:
         if bullets:
-            items = "".join(f"<li>{inline(item)}</li>" for item in bullets)
+            items = "".join(f"<li>{inline(item, resolve_link=resolve_link)}</li>" for item in bullets)
             parts.append(f"<ul>{items}</ul>")
             bullets.clear()
 
     for line in markdown.splitlines():
-        heading = _HEADING.match(line)
-        bullet = _BULLET.match(line)
+        if _FENCE.match(line):
+            flush_paragraph()
+            flush_bullets()
+            in_code = not in_code
+            continue
+        heading = None if in_code else _HEADING.match(line)
+        bullet = None if in_code else _BULLET.match(line)
         if heading:
             flush_paragraph()
             flush_bullets()
             level = len(heading.group(1))
             tag = "h3" if level >= 3 else "h2"
-            parts.append(f"<{tag}>{inline(heading.group(2).strip())}</{tag}>")
+            title = heading.group(2).strip()
+            if anchors is not None:
+                if not anchors:
+                    raise ProjectError(f"Heading {title!r} has no precomputed identifier.")
+                ident = anchors.pop(0)
+            else:
+                ident = _slug_heading(title)
+            parts.append(f'<{tag} id="{escape(ident)}">{inline(title, resolve_link=resolve_link)}</{tag}>')
         elif bullet:
             flush_paragraph()
             bullets.append(bullet.group(1).strip())
@@ -379,15 +581,16 @@ def prose_to_xhtml(markdown: str) -> str:
             flush_bullets()
         else:
             flush_bullets()
-            paragraph.append(line.strip())
+            paragraph.append(strip_unsafe_html(line).strip())
     flush_paragraph()
     flush_bullets()
     return "\n".join(parts)
 
 
-def inline(text: str) -> str:
+def inline(text: str, *, resolve_link=None) -> str:
     """Escape text and render a small inline Markdown subset as XHTML."""
 
+    text = strip_unsafe_html(text or "")
     if not text:
         return ""
     pieces: list[str] = []
@@ -404,8 +607,9 @@ def inline(text: str) -> str:
         elif token.startswith("["):
             label, href = token[1:].split("](", 1)
             href = href[:-1]
-            if _safe_href(href):
-                pieces.append(f"<a href={quoteattr(href)}>{_scripts(escape(label))}</a>")
+            resolved = resolve_link(href) if resolve_link is not None else (href if _safe_href(href) else None)
+            if resolved:
+                pieces.append(f"<a href={quoteattr(resolved)}>{_scripts(escape(label))}</a>")
             else:
                 pieces.append(_scripts(escape(token)))
         else:
@@ -416,8 +620,14 @@ def inline(text: str) -> str:
 
 
 def _scripts(escaped: str) -> str:
-    escaped = _HEBREW.sub(lambda match: f'<span lang="he" dir="rtl">{match.group(0)}</span>', escaped)
-    return _GREEK.sub(lambda match: f'<span lang="el">{match.group(0)}</span>', escaped)
+    escaped = _HEBREW.sub(
+        lambda match: f'<span xml:lang="he" lang="he" dir="rtl">{match.group(0)}</span>',
+        escaped,
+    )
+    return _GREEK.sub(
+        lambda match: f'<span xml:lang="grc" lang="grc">{match.group(0)}</span>',
+        escaped,
+    )
 
 
 def _safe_href(url: str) -> bool:
@@ -481,11 +691,23 @@ a {{ color: {theme.rabbi}; }}
   font-style: italic;
   color: {theme.ink};
 }}
+[dir="rtl"],
+span[lang="he"],
+span[lang="grc"] {{
+  unicode-bidi: isolate;
+}}
+.verse,
+.word {{
+  break-inside: avoid;
+  page-break-inside: avoid;
+}}
 .verse {{
   background: {theme.cream};
   border-left: 4px solid {theme.accent};
   padding: 0.8rem 1rem;
   margin: 1.2rem 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }}
 .verse p {{ margin: 0.4rem 0; }}
 .words {{
@@ -498,13 +720,15 @@ a {{ color: {theme.rabbi}; }}
   border: 1px solid {theme.accent};
   background: white;
   padding: 0.7rem 0.8rem;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }}
 .orig {{
   font-size: 1.45rem;
   color: {theme.ink};
   margin: 0;
 }}
-.orig[dir="rtl"] {{ text-align: right; }}
+.orig[dir="rtl"] {{ text-align: right; unicode-bidi: isolate; }}
 .tr, .st {{
   margin: 0.15rem 0;
   color: {theme.muted};
@@ -535,5 +759,6 @@ a {{ color: {theme.rabbi}; }}
   color: {theme.muted};
   margin-top: 2rem;
 }}
-span[lang="he"] {{ font-size: 1.05em; }}
+span[lang="he"] {{ font-size: 1.05em; unicode-bidi: isolate; }}
+span[lang="grc"] {{ unicode-bidi: isolate; }}
 """.strip() + "\n"

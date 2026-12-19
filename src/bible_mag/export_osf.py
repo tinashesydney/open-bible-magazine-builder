@@ -5,10 +5,23 @@ from __future__ import annotations
 import datetime as dt
 import re
 
-from bible_mag.blocks import Note, Verse, WordCards
-from bible_mag.compliance import assess
+from bible_mag.blocks import Note, Verse, WordCard, WordCards
 from bible_mag.errors import ProjectError
 from bible_mag.load import Project
+from bible_mag.preflight import preflight
+
+# A Strong's identifier is the whole field: letter plus digits. A search would
+# accept `G3056x` as `G3056` and hide the malformed tail.
+_STRONGS_ID = re.compile(r"([HG])0*(\d+)")
+
+# scripture-verify emits SV304 for the Greek denylist (including G2717).
+# Malformed numbers such as G3056x come back as errors without a code.
+# SV305 is accepted when a verifier build assigns it to that malformed case.
+_LEXICAL_ERROR_CODES = {"SV301", "SV302", "SV304", "SV305", ""}
+_REFERENCE_ERROR_CODES = {"SV101", "SV102", "SV401"}
+_REFERENCE_WARN_CODES = {"SV103"}
+_PERMISSION_ERROR_CODES = {"SV501", "SV502", "SV503", "SV505"}
+_PERMISSION_WARN_CODES = {"SV504"}
 
 
 def _slug(value: str) -> str:
@@ -23,17 +36,174 @@ def _book_from_ref(reference: str) -> str:
     return reference.strip().split(" ")[0] or "Scripture"
 
 
-def _clean_strongs(raw: str) -> str:
-    match = re.search(r"([HG])0*(\d+)", (raw or "").upper())
-    if match:
-        return f"{match.group(1)}{int(match.group(2))}"
-    return "H1"
+def _canonical_strongs(raw: str) -> str | None:
+    """Return H/G plus the integer, or None when `raw` is not only that identifier."""
+
+    text = re.sub(r"\s+", "", (raw or "").strip().upper())
+    match = _STRONGS_ID.fullmatch(text)
+    if match is None:
+        return None
+    number = int(match.group(2))
+    if number < 1:
+        return None
+    return f"{match.group(1)}{number}"
 
 
-def export_project_to_osf(project: Project, *, profile: str | None = None) -> dict:
+def _code_and_severity(finding) -> tuple[str, str]:
+    if isinstance(finding, dict):
+        return str(finding.get("code") or ""), str(finding.get("severity") or "")
+    return str(getattr(finding, "code", "") or ""), str(getattr(finding, "severity", "") or "")
+
+
+def _status_from_findings(
+    findings,
+    *,
+    checked: bool,
+    error_codes: set[str],
+    warn_codes: set[str] | None = None,
+) -> str:
+    """Fold one evidence dimension from checker output.
+
+    Unperformed checks stay `not_checked`. `pass` is returned only when the
+    check ran and produced none of the listed failures.
+    """
+
+    if not checked:
+        return "not_checked"
+    warnings = warn_codes or set()
+    saw_warn = False
+    for finding in findings:
+        code, severity = _code_and_severity(finding)
+        if severity == "error" and code in error_codes:
+            return "fail"
+        if severity in {"warning", "warn"} and code in warnings:
+            saw_warn = True
+    return "warn" if saw_warn else "pass"
+
+
+def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> dict[str, str]:
+    """Build OSF evidence dimensions from independent check results.
+
+    Reference and permissions come from the scripture-verify compliance report.
+    Lexical status comes only from Strong's checks on word cards. Quotation
+    text is not compared with an edition corpus, and no source-availability
+    probe is run, so those dimensions stay `not_checked`.
+    """
+
+    reference_findings = report.verifier_findings
+    if report.verses_ok and report.words_ok and report.copyright_notice_present:
+        permissions = _status_from_findings(
+            reference_findings,
+            checked=True,
+            error_codes=_PERMISSION_ERROR_CODES,
+            warn_codes=_PERMISSION_WARN_CODES,
+        )
+    else:
+        permissions = "fail"
+    return {
+        "reference_exists": _status_from_findings(
+            reference_findings,
+            checked=True,
+            error_codes=_REFERENCE_ERROR_CODES,
+            warn_codes=_REFERENCE_WARN_CODES,
+        ),
+        "quotation_match": "not_checked",
+        "lexical_occurrence": _status_from_findings(
+            lexical_findings,
+            checked=lexical_checked,
+            error_codes=_LEXICAL_ERROR_CODES,
+        ),
+        "permissions_status": permissions,
+        "source_availability": "not_checked",
+    }
+
+
+def _translations_used(project: Project) -> list[str]:
+    found: list[str] = []
+    default = (project.book.scripture.translation or "").strip()
+    for chapter in project.chapters:
+        for block in chapter.blocks:
+            if not isinstance(block, Verse):
+                continue
+            label = (block.translation or default).strip()
+            if label and label not in found:
+                found.append(label)
+    if not found and default:
+        found.append(default)
+    return found
+
+
+def _scripture_sources(project: Project) -> list[dict]:
+    sources: list[dict] = []
+    seen: set[str] = set()
+    for label in _translations_used(project):
+        source_id = _slug(label)
+        if source_id in seen:
+            suffix = 2
+            while f"{source_id}-{suffix}" in seen:
+                suffix += 1
+            source_id = f"{source_id}-{suffix}"
+        seen.add(source_id)
+        source = {"id": source_id, "label": label, "type": "scripture"}
+        if project.book.edition:
+            source["edition"] = project.book.edition
+        sources.append(source)
+    if not sources:
+        sources.append({"id": "scripture", "label": "Scripture", "type": "scripture"})
+    return sources
+
+
+def _lexical_probe(card: WordCard) -> str:
+    """Text that makes scripture-verify actually classify the identifier.
+
+    A bare `H1`–`H6` / `G1`–`G6` is ignored unless a cue word is present, which
+    is how an invented fallback used to disappear. The cue is not placed in
+    parentheses, so it is not read as a gloss.
+    """
+
+    raw = (card.strongs or "").strip()
+    if not raw:
+        return ""
+    cue = "Greek" if raw.upper().startswith("G") or card.language == "el" else "Hebrew"
+    return f"{cue} {raw}"
+
+
+def _require_strongs(card: WordCard, location: str, findings: list) -> str:
+    raw = (card.strongs or "").strip()
+    canonical = _canonical_strongs(raw)
+    if canonical is not None:
+        return canonical
+    malformed = next(
+        (
+            (finding.message if not isinstance(finding, dict) else finding.get("message"))
+            for finding in findings
+            if _code_and_severity(finding)[1] == "error"
+        ),
+        None,
+    )
+    if not raw:
+        detail = f"word card {card.term!r} has no Strong's number"
+    elif malformed:
+        detail = str(malformed)
+    else:
+        detail = f"word card {card.term!r} has malformed Strong's number {raw!r}"
+    raise ProjectError(
+        f"{location}: {detail}. The identifier is not invented or repaired, and it is not replaced with H1."
+    )
+
+
+def export_project_to_osf(
+    project: Project,
+    *,
+    profile: str | None = None,
+    skip_check: bool = False,
+) -> dict:
     """Convert a loaded bible-mag Project into a validated OSF v1 dictionary."""
+
     try:
-        from scripture_verify.osf import compute_content_hash
+        from scripture_verify.models import ERROR as SV_ERROR
+        from scripture_verify.osf import compute_content_hash, validate_osf_data
+        from scripture_verify.strongs import check_strongs
         from scripture_verify.version import __version__ as sv_version
     except ImportError as exc:
         raise ProjectError(
@@ -41,7 +211,7 @@ def export_project_to_osf(project: Project, *, profile: str | None = None) -> di
             "Install it with: pip install scripture-verify"
         ) from exc
 
-    report = assess(project, profile=profile)
+    report = preflight(project, profile=profile, skip_check=skip_check)
     book = project.book
     study_id = _slug(book.title)
 
@@ -49,6 +219,7 @@ def export_project_to_osf(project: Project, *, profile: str | None = None) -> di
     passages: list[dict] = []
     word_studies: list[dict] = []
     rabbinic_notes: list[dict] = []
+    lexical_findings: list = []
 
     passage_idx = 0
     word_idx = 0
@@ -90,8 +261,12 @@ def export_project_to_osf(project: Project, *, profile: str | None = None) -> di
                 )
             elif isinstance(block, WordCards):
                 for card in block.cards:
+                    location = f"{chapter.path.as_posix()}:{block.line}"
+                    probe = _lexical_probe(card)
+                    card_findings = check_strongs(probe, location) if probe else []
+                    lexical_findings.extend(card_findings)
+                    strong = _require_strongs(card, location, card_findings)
                     word_idx += 1
-                    strong = _clean_strongs(card.strongs)
                     role = "hebrew" if strong.startswith("H") else "new-testament"
                     wid = f"w-{word_idx}-{_slug(card.transliteration or card.term)}"
                     word_studies.append(
@@ -136,6 +311,24 @@ def export_project_to_osf(project: Project, *, profile: str | None = None) -> di
     if not passages:
         raise ProjectError("Cannot export OSF v1 study: book contains no :::verse blocks.")
 
+    dimensions = evidence_dimensions(
+        report,
+        lexical_findings,
+        lexical_checked=word_idx > 0,
+    )
+    lexical_errors = [f for f in lexical_findings if _code_and_severity(f)[1] == "error"]
+    lexical_warnings = [f for f in lexical_findings if _code_and_severity(f)[1] in {"warning", "warn"}]
+    lexical_notes = [f for f in lexical_findings if _code_and_severity(f)[1] == "info"]
+
+    rights = {
+        "scripture_translation": book.scripture.translation or "Public Domain",
+        "publisher_profile": profile or "custom",
+        "copyright_notice": book.scripture.copyright_notice.strip() or "No copyright notice specified.",
+        "provenance": f"Exported from open-bible-magazine-builder ({book.path.name}).",
+    }
+    if book.license.strip():
+        rights["license"] = book.license.strip()
+
     study = {
         "osf_version": "1.0",
         "id": study_id,
@@ -146,39 +339,19 @@ def export_project_to_osf(project: Project, *, profile: str | None = None) -> di
         "edition": book.edition or "2.0",
         "language": book.language or "en",
         "summary": book.subtitle or f"Exported from {book.title} via open-bible-magazine-builder.",
-        "sources": [
-            {
-                "id": "primary-scripture",
-                "label": book.scripture.translation or "Scripture",
-                "type": "scripture",
-                "edition": book.edition or "",
-                "license": "See rights.copyright_notice",
-            }
-        ],
+        "sources": _scripture_sources(project),
         "evidence": {
             "verifier": "scripture-verify",
             "verifier_version": sv_version,
             "verified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "dimensions": {
-                "reference_exists": "pass" if report.ok else "fail",
-                "quotation_match": "not_checked",
-                "lexical_occurrence": "pass",
-                "permissions_status": "pass" if (report.verses_ok and report.words_ok and report.copyright_notice_present) else "fail",
-                "source_availability": "offline_snapshot",
-            },
+            "dimensions": dimensions,
             "findings_summary": {
-                "errors": len(report.errors),
-                "warnings": len(report.warnings),
-                "notes": 0,
+                "errors": len(report.errors) + len(lexical_errors),
+                "warnings": len(report.warnings) + len(lexical_warnings),
+                "notes": len(lexical_notes),
             },
         },
-        "rights": {
-            "scripture_translation": book.scripture.translation or "Public Domain",
-            "publisher_profile": profile or "custom",
-            "copyright_notice": book.scripture.copyright_notice.strip() or "No copyright notice specified.",
-            "license": "MIT",
-            "provenance": f"Exported from open-bible-magazine-builder ({book.path.name}).",
-        },
+        "rights": rights,
         "topics": topics,
         "passages": passages,
         "word_studies": word_studies,
@@ -188,4 +361,8 @@ def export_project_to_osf(project: Project, *, profile: str | None = None) -> di
         "bibliography": [],
     }
     study["content_hash"] = compute_content_hash(study)
+    problems = [finding for finding in validate_osf_data(study, verify_hash=True) if finding.severity == SV_ERROR]
+    if problems:
+        detail = "; ".join(finding.message for finding in problems)
+        raise ProjectError(f"OSF validation failed: {detail}")
     return study

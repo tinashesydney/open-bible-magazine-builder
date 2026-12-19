@@ -14,6 +14,7 @@ from bible_mag.errors import ComplianceError, ProjectError
 from bible_mag.export_epub import export_project_to_epub
 from bible_mag.export_osf import export_project_to_osf
 from bible_mag.load import load_project
+from bible_mag.preflight import atomic_publish
 from bible_mag.renderers import RendererUnavailable, get_renderer
 from bible_mag.scaffold import init_project
 from bible_mag.themes import THEMES
@@ -124,14 +125,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
     project = load_project(args.book)
     if args.format == "epub":
         output = args.output if args.output is not None else args.book.with_suffix(".epub")
-        export_project_to_epub(project, output)
+        export_project_to_epub(project, output, profile=args.profile)
         print(f"Exported EPUB 3 to {output}")
         return 0
     study = export_project_to_osf(project, profile=args.profile)
     rendered = json.dumps(study, indent=2, ensure_ascii=False) + "\n"
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered, encoding="utf-8")
+        atomic_publish(args.output, lambda path: path.write_text(rendered, encoding="utf-8"))
         print(f"Exported OSF v1 study to {args.output}")
     else:
         sys.stdout.write(rendered)
