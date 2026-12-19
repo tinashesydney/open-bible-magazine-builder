@@ -27,7 +27,7 @@ dependencies = [
   "PyYAML>=6",
   "weasyprint>=62",
   "pyphen>=0.14",
-  "scripture-verify>=2.4.0,<3.0.0",
+  "scripture-verify>=2.5.0,<3.0.0",
   "defusedxml>=0.7",
 ]
 

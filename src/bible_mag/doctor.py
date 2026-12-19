@@ -122,15 +122,15 @@ def _scripture_verify_check() -> dict:
             "name": "scripture_verify",
             "ok": False,
             "detail": f"scripture-verify could not be imported ({exc}).",
-            "suggestion": 'pip install "scripture-verify>=2.4.0,<3.0.0"',
+            "suggestion": 'pip install "scripture-verify>=2.5.0,<3.0.0"',
         }
     version = str(getattr(scripture_verify, "__version__", "") or "")
     if not _version_in_range(version):
         return {
             "name": "scripture_verify",
             "ok": False,
-            "detail": f"scripture-verify {version or 'unknown'} is outside >=2.4.0,<3.0.0.",
-            "suggestion": 'pip install "scripture-verify>=2.4.0,<3.0.0"',
+            "detail": f"scripture-verify {version or 'unknown'} is outside >=2.5.0,<3.0.0.",
+            "suggestion": 'pip install "scripture-verify>=2.5.0,<3.0.0"',
         }
     return {
         "name": "scripture_verify",
@@ -159,4 +159,4 @@ def _version_in_range(text: str) -> bool:
     major, minor, patch = parts[0], parts[1], parts[2]
     if major != 2:
         return False
-    return (minor, patch) >= (4, 0)
+    return (minor, patch) >= (5, 0)

@@ -21,6 +21,7 @@
 - **PDF/UA.** Chapter titles are headings, pages have bookmarks, `/Lang` follows `book.yaml`, and WeasyPrint writes `pdf/ua-1` when that variant is available. Images need an `alt` attribute (`alt=""` for decorative).
 - **`bible-mag doctor`.** Reports WeasyPrint, Hebrew and Greek font coverage, and the scripture-verify version. Manifest errors include `file:line:col` and a suggestion, and a failed `check` or `export` prints the next command.
 - **Pinned actions.** Third-party GitHub Actions are pinned to commit SHAs, including the workflow `bible-mag init --ci github` writes. Dependabot checks them weekly.
+- **scripture-verify 2.5.0.** Evidence dimensions come from that release's `derive_dimensions`. CI installs commit `0f5b9324629606a9fec6e2a20cd8514b2bc57f96`.
 
 ## What's New in v2.4
 

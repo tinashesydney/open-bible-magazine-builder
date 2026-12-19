@@ -30,15 +30,15 @@ jobs:
             libopenjp2-7-dev \
             shared-mime-info
 
-      # scripture-verify is not on PyPI. Install the pinned v2.4.0 commit before
-      # the package so pip can satisfy scripture-verify>=2.4.0,<3.0.0. Do not float
-      # on @main. The pin moves to scripture-verify v2.5.0 after that release merges.
+      # scripture-verify is not on PyPI. Install the merged v2.5.0 commit before
+      # the package so pip can satisfy scripture-verify>=2.5.0,<3.0.0. Do not float
+      # on @main.
       - name: Install the package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@9ab9891f71d1653f1b59637c24d615b514904726"
+          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@0f5b9324629606a9fec6e2a20cd8514b2bc57f96"
           python -m pip install -e ".[dev]"
-          python -c "import scripture_verify; assert scripture_verify.__version__ == '2.4.0', scripture_verify.__version__"
+          python -c "import scripture_verify; assert scripture_verify.__version__ == '2.5.0', scripture_verify.__version__"
 
       - name: Run tests
         run: pytest

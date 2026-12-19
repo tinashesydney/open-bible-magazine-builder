@@ -152,32 +152,53 @@ def test_nfd_hebrew_is_normalized_before_the_hash(tmp_path: Path):
 
 
 def test_byte_limit_counts_utf8_including_hebrew(tmp_path: Path):
-    def rendered(text: str) -> bytes:
-        book = write_book(
-            tmp_path / str(abs(hash(text)) % 10_000_000),
-            {"01.md": PROSE + f"\n:::verse John 1:1 (KJV)\n{text}\n:::\n"},
-        )
-        return export_osf_bytes(load_project(book), skip_check=True)
+    """A Hebrew letter is two UTF-8 bytes. Passage text is capped at 65,536, so the pad is bibliography."""
 
-    base = rendered("א")
-    longer = rendered("אא")
-    per = len(longer) - len(base)
-    assert per == 2
-    gap = EXPLORER_UTF8_LIMIT - len(base)
-    extra_letters, remainder = divmod(gap, per)
-    # A leftover byte is an ASCII letter. A trailing space would be stripped.
-    exact = "א" * (1 + extra_letters) + ("x" * remainder)
-    exact_bytes = rendered(exact)
-    assert len(exact_bytes) == EXPLORER_UTF8_LIMIT
-    output = tmp_path / "kept.osf.json"
-    output.write_text("KEEP", encoding="utf-8")
+    from scripture_verify import validate_osf_data
+
+    book = write_book(
+        tmp_path,
+        {"01.md": PROSE + "\n:::verse John 1:1 (KJV)\nIn the beginning.\n:::\n"},
+    )
+    study = export_project_to_osf(load_project(book), skip_check=True)
+
+    def packed(alefs: int, tail: str = "") -> bytes:
+        chunks: list[str] = []
+        remaining = alefs
+        while remaining:
+            take = min(60_000, remaining)
+            chunks.append("א" * take)
+            remaining -= take
+        if tail:
+            if chunks and len(chunks[-1]) + len(tail) <= 60_000:
+                chunks[-1] += tail
+            else:
+                chunks.append(tail)
+        body = dict(study)
+        body["bibliography"] = chunks
+        body["content_hash"] = content_hash(body)
+        return osf_document_bytes(body)
+
+    assert len(packed(2)) - len(packed(1)) == 2
+    low, high = 0, EXPLORER_UTF8_LIMIT
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(packed(mid)) <= EXPLORER_UTF8_LIMIT:
+            low = mid
+        else:
+            high = mid - 1
+    gap = EXPLORER_UTF8_LIMIT - len(packed(low))
+    exact = packed(low, "x" * gap)
+    assert len(exact) == EXPLORER_UTF8_LIMIT
+    enforce_osf_payload(exact)
+    problems = [
+        finding
+        for finding in validate_osf_data(json.loads(exact), verify_hash=True)
+        if str(getattr(finding, "severity", "")) == "error"
+    ]
+    assert problems == []
     with pytest.raises(ProjectError, match="5000001"):
-        book = write_book(
-            tmp_path / "over",
-            {"01.md": PROSE + f"\n:::verse John 1:1 (KJV)\n{exact}x\n:::\n"},
-        )
-        export_project_to_osf(load_project(book), skip_check=True)
-    assert output.read_text(encoding="utf-8") == "KEEP"
+        enforce_osf_payload(packed(low, "x" * gap + "y"))
 
 
 def test_nesting_limit_is_counted_on_the_json_text():

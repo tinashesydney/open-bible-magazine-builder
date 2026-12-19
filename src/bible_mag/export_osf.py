@@ -21,14 +21,6 @@ from bible_mag.repro import source_stamp
 # accept `G3056x` as `G3056` and hide the malformed tail.
 _STRONGS_ID = re.compile(r"([HG])0*(\d+)")
 
-# Used only when scripture-verify's catalog cannot be imported. The live
-# export asks scripture_verify.diagnostics for the same sets, and it does not
-# treat SV103 as a reference warning.
-_LEXICAL_ERROR_CODES = frozenset({"SV301", "SV302", "SV304", "SV305"})
-_REFERENCE_ERROR_CODES = frozenset({"SV101", "SV102", "SV401"})
-_PERMISSION_ERROR_CODES = frozenset({"SV501", "SV502", "SV503", "SV505"})
-_PERMISSION_WARN_CODES = frozenset({"SV504"})
-
 # covenant-explorer rejects an OSF document above this UTF-8 size.
 EXPLORER_UTF8_LIMIT = 5_000_000
 # scripture-verify rejects nesting deeper than this many containers.
@@ -72,100 +64,55 @@ def _code_and_severity(finding) -> tuple[str, str]:
     return str(getattr(finding, "code", "") or ""), str(getattr(finding, "severity", "") or "")
 
 
-def _dimension_codes() -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
-    """Return scripture-verify's own dimension code sets.
+def _as_finding(item):
+    """Adapt a dict or checker object to the Finding shape ``derive_dimensions`` reads."""
 
-    ``REFERENCE_ERROR_CODES`` does not include SV103. A chapter-only citation
-    stays a warning and does not move ``reference_exists`` to ``warn``.
-    """
+    from scripture_verify.models import Finding
 
-    try:
-        from scripture_verify.diagnostics import (
-            LEXICAL_ERROR_CODES,
-            PERMISSION_ERROR_CODES,
-            PERMISSION_WARNING_CODES,
-            REFERENCE_ERROR_CODES,
-        )
-    except ImportError:
-        return (
-            _REFERENCE_ERROR_CODES,
-            _LEXICAL_ERROR_CODES,
-            _PERMISSION_ERROR_CODES,
-            _PERMISSION_WARN_CODES,
-        )
-    return (
-        frozenset(REFERENCE_ERROR_CODES),
-        frozenset(LEXICAL_ERROR_CODES),
-        frozenset(PERMISSION_ERROR_CODES),
-        frozenset(PERMISSION_WARNING_CODES),
-    )
-
-
-def _status_from_findings(
-    findings,
-    *,
-    checked: bool,
-    error_codes: frozenset[str] | set[str],
-    warn_codes: frozenset[str] | set[str] | None = None,
-    fail_blank_code: bool = False,
-) -> str:
-    """Fold one evidence dimension from checker output.
-
-    Unperformed checks stay `not_checked`. `pass` is returned only when the
-    check ran and produced none of the listed failures. A blank code fails
-    only the lexical dimension, where a malformed Strong's number can come
-    back without a catalog code.
-    """
-
-    if not checked:
-        return "not_checked"
-    warnings = warn_codes or set()
-    saw_warn = False
-    for finding in findings:
-        code, severity = _code_and_severity(finding)
-        if severity == "error" and (code in error_codes or (fail_blank_code and not code)):
-            return "fail"
-        if severity in {"warning", "warn"} and code in warnings:
-            saw_warn = True
-    return "warn" if saw_warn else "pass"
+    if isinstance(item, Finding):
+        return item
+    if isinstance(item, dict):
+        code = str(item.get("code") or "")
+        severity = str(item.get("severity") or "")
+        message = str(item.get("message") or "")
+        verifier = str(item.get("verifier") or "scripture")
+    else:
+        code = str(getattr(item, "code", "") or "")
+        severity = str(getattr(item, "severity", "") or "")
+        message = str(getattr(item, "message", "") or "")
+        verifier = str(getattr(item, "verifier", "") or "scripture")
+    return Finding(verifier=verifier, severity=severity, message=message, code=code)
 
 
 def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> dict[str, str]:
-    """Build OSF evidence dimensions from independent check results.
+    """Build OSF evidence dimensions with scripture-verify's ``derive_dimensions``.
 
-    Reference and permissions come from the scripture-verify compliance report.
-    Lexical status comes only from Strong's checks on word cards. Quotation
-    text is not compared with an edition corpus, and no source-availability
-    probe is run, so those dimensions stay `not_checked`.
+    Scripture findings score reference and permissions. Strong's findings score
+    lexical status only when word cards were checked. Quotation text is not
+    compared with an edition, and no Sefaria probe is run, so those dimensions
+    stay ``not_checked``. A book that misses its own verse, percentage, or
+    copyright gate still records ``permissions_status: fail``. An error with
+    no catalog code still fails the lexical dimension.
     """
 
-    reference_codes, lexical_codes, permission_errors, permission_warnings = _dimension_codes()
-    reference_findings = report.verifier_findings
-    if report.verses_ok and report.words_ok and report.copyright_notice_present:
-        permissions = _status_from_findings(
-            reference_findings,
-            checked=True,
-            error_codes=permission_errors,
-            warn_codes=permission_warnings,
-        )
-    else:
-        permissions = "fail"
-    return {
-        "reference_exists": _status_from_findings(
-            reference_findings,
-            checked=True,
-            error_codes=reference_codes,
-        ),
-        "quotation_match": "not_checked",
-        "lexical_occurrence": _status_from_findings(
-            lexical_findings,
-            checked=lexical_checked,
-            error_codes=lexical_codes,
-            fail_blank_code=True,
-        ),
-        "permissions_status": permissions,
-        "source_availability": "not_checked",
-    }
+    from scripture_verify import derive_dimensions
+
+    findings = [_as_finding(item) for item in list(report.verifier_findings) + list(lexical_findings)]
+    dimensions = derive_dimensions(
+        findings,
+        scripture=True,
+        sefaria=False,
+        strongs=lexical_checked,
+        offline=False,
+    )
+    if not (report.verses_ok and report.words_ok and report.copyright_notice_present):
+        dimensions["permissions_status"] = "fail"
+    if lexical_checked and any(
+        severity == "error" and not code
+        for code, severity in (_code_and_severity(item) for item in lexical_findings)
+    ):
+        dimensions["lexical_occurrence"] = "fail"
+    return dimensions
 
 
 def _translations_used(project: Project) -> list[str]:
@@ -446,6 +393,8 @@ def _finish_osf(study: dict) -> tuple[dict, bytes]:
     ]
     if problems:
         detail = "; ".join(finding.message for finding in problems)
+        if len(detail) > 500:
+            detail = detail[:500] + "…"
         raise ProjectError(f"OSF validation failed: {detail}")
     return parsed, payload
 
@@ -698,7 +647,6 @@ def export_project_to_osf_parts(
             "citation": block.source.strip(),
             "work": block.source.strip(),
             "summary": block.body.strip(),
-            "sefaria_url": "",
             "links": [],
             "passage_ids": linked,
             "topic_ids": [topic_ids[item.topic_index]],

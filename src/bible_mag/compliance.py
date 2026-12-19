@@ -236,9 +236,6 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
 
     lexical_findings = _strongs_findings(project)
     all_sv_findings = [*sv_quoted.findings, *sv_prose.findings, *lexical_findings]
-    from bible_mag.export_osf import _dimension_codes
-
-    _, lexical_codes, _, _ = _dimension_codes()
     seen_msgs: set[tuple[str, str, str]] = set()
     for finding in all_sv_findings:
         code = str(getattr(finding, "code", "") or "")
@@ -257,7 +254,7 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
         if key in seen_msgs:
             continue
         seen_msgs.add(key)
-        lexical = getattr(finding, "verifier", "") == "strongs" or code in lexical_codes
+        lexical = getattr(finding, "verifier", "") == "strongs"
         if severity == _ERROR and lexical and allow_failing_evidence:
             warnings.append(located)
         elif severity == _ERROR:
