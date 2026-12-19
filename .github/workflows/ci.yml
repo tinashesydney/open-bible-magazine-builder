@@ -43,7 +43,9 @@ jobs:
       - name: Check and build the sample book
         run: |
           bible-mag check examples/covenant-blessing-sample/book.yaml
+          bible-mag export examples/covenant-blessing-sample/book.yaml --format epub -o /tmp/covenant-blessing-sample.epub
           bible-mag build examples/covenant-blessing-sample/book.yaml -o /tmp/covenant-blessing-sample.pdf
+          test -s /tmp/covenant-blessing-sample.epub
           test -s /tmp/covenant-blessing-sample.pdf
 
       - uses: actions/upload-artifact@v4

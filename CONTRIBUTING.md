@@ -1,6 +1,6 @@
 # Contributing
 
-Open Bible Magazine is a Python library and a command-line publisher. Changes should keep `bible-mag init`, `bible-mag check`, and `bible-mag build` working on the sample book.
+Open Bible Magazine is a Python library and a command-line publisher. Changes should keep `bible-mag init`, `bible-mag check`, `bible-mag export`, and `bible-mag build` working on the sample book.
 
 ## Setup
 
@@ -18,6 +18,8 @@ On macOS, `brew install weasyprint` installs the libraries the Python package ex
 ```bash
 pytest
 bible-mag check examples/covenant-blessing-sample/book.yaml
+bible-mag export examples/covenant-blessing-sample/book.yaml --format osf -o /tmp/covenant-blessing.osf.json
+bible-mag export examples/covenant-blessing-sample/book.yaml --format epub -o /tmp/covenant-blessing.epub
 bible-mag build examples/covenant-blessing-sample/book.yaml -o /tmp/covenant-blessing.pdf
 ```
 
