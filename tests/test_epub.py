@@ -22,8 +22,8 @@ DC = "http://purl.org/dc/elements/1.1/"
 XHTML = "http://www.w3.org/1999/xhtml"
 
 
-def test_package_version_is_2_3_0():
-    assert __version__ == "2.3.0"
+def test_package_version_is_2_4_0():
+    assert __version__ == "2.4.0"
 
 
 def test_sample_epub_archive_is_valid_epub3(tmp_path: Path, capsys):

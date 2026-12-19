@@ -30,15 +30,15 @@ jobs:
             libopenjp2-7-dev \
             shared-mime-info
 
-      # Pin scripture-verify. v2.2.0 (this commit) omits SV504; v2.3.0 restores
-      # it as a warning. Do not float on @main.
-      - name: Install scripture-verify
+      # scripture-verify is not on PyPI. Install the pinned v2.4.0 commit before
+      # the package so pip can satisfy scripture-verify>=2.3.0. Do not float
+      # on @main.
+      - name: Install the package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@c5455b5e749ea5ca38cef46bd5534f2e09163453"
-
-      - name: Install the package
-        run: python -m pip install -e ".[dev]"
+          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@9ab9891f71d1653f1b59637c24d615b514904726"
+          python -m pip install -e ".[dev]"
+          python -c "import scripture_verify; assert scripture_verify.__version__ == '2.4.0', scripture_verify.__version__"
 
       - name: Run tests
         run: pytest
@@ -47,8 +47,10 @@ jobs:
         run: |
           bible-mag check examples/covenant-blessing-sample/book.yaml
           bible-mag export examples/covenant-blessing-sample/book.yaml --format epub -o /tmp/covenant-blessing-sample.epub
+          bible-mag export examples/covenant-blessing-sample/book.yaml --format osf --explorer-compatible -o /tmp/covenant-blessing-sample.osf.json
           bible-mag build examples/covenant-blessing-sample/book.yaml -o /tmp/covenant-blessing-sample.pdf
           test -s /tmp/covenant-blessing-sample.epub
+          test -s /tmp/covenant-blessing-sample.osf.json
           test -s /tmp/covenant-blessing-sample.pdf
 
       - uses: actions/upload-artifact@v4

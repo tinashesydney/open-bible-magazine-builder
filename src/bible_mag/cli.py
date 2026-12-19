@@ -8,18 +8,10 @@ import sys
 from pathlib import Path
 
 from bible_mag import __version__
-from bible_mag.build import build_pdf
-from bible_mag.compliance import assess, format_report
 from bible_mag.errors import ComplianceError, ProjectError
-from bible_mag.export_epub import export_project_to_epub
-from bible_mag.export_osf import export_project_to_osf
-from bible_mag.load import load_project
-from bible_mag.preflight import atomic_publish
 from bible_mag.presets import PRESETS
-from bible_mag.renderers import RendererUnavailable, get_renderer
-from bible_mag.scaffold import init_project
+from bible_mag.renderers import RendererUnavailable
 from bible_mag.themes import THEMES
-from bible_mag.usfm import import_usfm_file
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bible-mag: {exc}", file=sys.stderr)
         return 2
     except ComplianceError as exc:
+        from bible_mag.compliance import format_report
+
         if getattr(args, "json", False):
             print(json.dumps(exc.report.to_json(), indent=2, ensure_ascii=False))
         else:
@@ -94,6 +88,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     export.add_argument("--profile", default=None, help="optional publisher profile for OSF evidence")
     export.add_argument(
+        "--explorer-compatible",
+        action="store_true",
+        help="refuse an OSF document larger than 5000000 UTF-8 bytes (covenant-explorer limit)",
+    )
+    export.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -136,6 +135,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    from bible_mag.scaffold import init_project
+
     book = init_project(
         args.directory,
         theme=args.theme,
@@ -156,6 +157,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_usfm(args: argparse.Namespace) -> int:
+    from bible_mag.preflight import atomic_publish
+    from bible_mag.usfm import import_usfm_file
+
     markdown = import_usfm_file(args.file)
     if args.output is not None:
         atomic_publish(args.output, lambda path: path.write_text(markdown, encoding="utf-8"))
@@ -166,6 +170,9 @@ def _cmd_import_usfm(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    from bible_mag.compliance import assess, format_report
+    from bible_mag.load import load_project
+
     project = load_project(args.book)
     report = assess(project, profile=args.profile or project.book.profile or None)
     if args.json:
@@ -176,14 +183,26 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    from bible_mag.export_osf import osf_document_text
+    from bible_mag.load import load_project
+    from bible_mag.preflight import atomic_publish
+
     project = load_project(args.book)
     if args.format == "epub":
+        from bible_mag.export_epub import export_project_to_epub
+
         output = args.output if args.output is not None else args.book.with_suffix(".epub")
         export_project_to_epub(project, output, profile=args.profile)
         print(f"Exported EPUB 3 to {output}")
         return 0
-    study = export_project_to_osf(project, profile=args.profile)
-    rendered = json.dumps(study, indent=2, ensure_ascii=False) + "\n"
+    from bible_mag.export_osf import export_project_to_osf
+
+    study = export_project_to_osf(
+        project,
+        profile=args.profile,
+        explorer_compatible=args.explorer_compatible,
+    )
+    rendered = osf_document_text(study)
     if args.output is not None:
         atomic_publish(args.output, lambda path: path.write_text(rendered, encoding="utf-8"))
         print(f"Exported OSF v1 study to {args.output}")
@@ -193,6 +212,9 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
+    from bible_mag.build import build_pdf
+    from bible_mag.renderers import get_renderer
+
     report = build_pdf(
         args.book,
         args.output,

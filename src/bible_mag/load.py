@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import os
 import re
+import stat
 import uuid
 
 import yaml
@@ -14,6 +16,7 @@ from bible_mag.blocks import Chapter, parse_chapter
 from bible_mag.errors import ProjectError
 from bible_mag.presets import PRESETS
 from bible_mag.themes import Theme, resolve_theme
+from bible_mag.yaml_limits import load_capped_yaml
 
 _BOOK_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$")
@@ -81,33 +84,45 @@ def load_project(path: Path) -> Project:
     can print them in one report.
     """
 
-    path = Path(path)
-    if not path.is_file():
-        raise ProjectError(f"Book file not found: {path}")
+    requested = Path(path)
+    # A relative book path is relative to the process working directory.
+    # Joining it onto its own parent would look for book.yaml inside itself.
+    path = requested if requested.is_absolute() else Path.cwd() / requested
+    status, resolved = book_resource_status(path, path.parent)
+    if status == "escape":
+        raise ProjectError(f"Book file resolves outside its directory: {requested}")
+    if status != "ok" or resolved is None:
+        raise ProjectError(f"Book file not found: {requested}")
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise ProjectError(f"Could not parse {path.name}: {exc}") from exc
+        raw = resolved.read_bytes()
     except OSError as exc:
         raise ProjectError(f"Could not read {path}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise ProjectError(f"Could not read {path}: {exc}") from exc
+    try:
+        loaded = load_capped_yaml(text, label=path.name)
+    except yaml.YAMLError as exc:
+        raise ProjectError(f"Could not parse {path.name}: {exc}") from exc
     if not isinstance(loaded, dict):
         raise ProjectError(f"{path.name} must be a YAML mapping.")
 
     book = _book_from_mapping(path, loaded)
     chapters: list[Chapter] = []
     for number, chapter_path in enumerate(book.chapter_paths, start=1):
-        absolute = chapter_path if chapter_path.is_absolute() else book.root / chapter_path
         display = _display_path(chapter_path, book.root)
-        if _escapes_book_root(chapter_path, book.root):
+        status, resolved = book_resource_status(chapter_path, book.root)
+        if status == "escape":
             book.errors.append(
                 f"Chapter path escapes the book directory: {chapter_path.as_posix()}"
             )
             continue
-        if not absolute.is_file():
+        if status != "ok" or resolved is None:
             book.errors.append(f"Chapter file not found: {display.as_posix()}")
             continue
         try:
-            text = absolute.read_text(encoding="utf-8")
+            text = resolved.read_text(encoding="utf-8")
         except OSError as exc:
             book.errors.append(f"Could not read {display.as_posix()}: {exc}")
             continue
@@ -181,8 +196,8 @@ def _book_from_mapping(path: Path, raw: dict) -> Book:
     )
     if book.cover:
         cover_path = Path(book.cover)
-        absolute = cover_path if cover_path.is_absolute() else root / cover_path
-        if _escapes_book_root(cover_path, root) or not absolute.is_file():
+        status, _resolved = book_resource_status(cover_path, root)
+        if status != "ok":
             errors.append(f"Cover image not found: {book.cover}")
     book.chapter_paths = _chapter_paths(raw.get("chapters"), errors)
     return book
@@ -234,20 +249,72 @@ def _default_footer(series: str, title: str) -> str:
     return series or title
 
 
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _allowed_roots(root: Path, extra_roots: tuple[Path, ...]) -> list[Path]:
+    roots: list[Path] = []
+    for candidate in (root, *extra_roots):
+        raw = Path(candidate)
+        lexical = Path(os.path.abspath(raw))
+        if lexical not in roots:
+            roots.append(lexical)
+        try:
+            resolved = raw.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def book_resource_status(
+    path: Path,
+    root: Path,
+    *,
+    extra_roots: tuple[Path, ...] = (),
+) -> tuple[str, Path | None]:
+    """Resolve `path` to a regular file inside `root` or `extra_roots`.
+
+    Returns ``("ok", resolved)``, ``("escape", None)`` when the path or a
+    symlink it follows leaves every allowed root, ``("missing", None)`` when
+    the file is not there, or ``("unsafe", None)`` when it is not a regular
+    file. The file contents are not read. An absolute path that is already
+    outside every allowed root is rejected before the filesystem is queried.
+    """
+
+    roots = _allowed_roots(root, extra_roots)
+    if not roots:
+        return "escape", None
+    candidate = path if path.is_absolute() else root / path
+    lexical = Path(os.path.abspath(candidate))
+    if not any(_within(lexical, allowed) for allowed in roots):
+        return "escape", None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return "missing", None
+    if not any(_within(resolved, allowed) for allowed in roots):
+        return "escape", None
+    try:
+        info = resolved.lstat()
+    except OSError:
+        return "missing", None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return "unsafe", None
+    return "ok", resolved
+
+
 def _escapes_book_root(chapter_path: Path, root: Path) -> bool:
     """True when `chapter_path` resolves outside the book directory."""
 
-    root_resolved = root.resolve()
-    candidate = chapter_path if chapter_path.is_absolute() else root / chapter_path
-    try:
-        resolved = candidate.resolve()
-    except OSError:
-        return True
-    try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        return True
-    return False
+    status, _resolved = book_resource_status(chapter_path, root)
+    return status == "escape"
 
 
 def _display_path(chapter_path: Path, root: Path) -> Path:
@@ -355,6 +422,16 @@ def _publisher(raw: dict) -> str:
 
 
 def _text(value) -> str:
-    if value is None:
+    """Return a scalar book field.
+
+    Lists and mappings are rejected. An alias chain that expands into a
+    collection must not be stringified into a title, header, or path.
+    """
+
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, bool) or value is None:
         return ""
-    return str(value).strip()
+    if isinstance(value, (int, float)):
+        return str(value).strip()
+    return ""

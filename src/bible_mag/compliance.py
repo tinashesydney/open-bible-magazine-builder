@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
 from bible_mag.errors import ProjectError
@@ -139,6 +140,28 @@ def _collect_project_parts(project: Project) -> tuple[str, str, dict[str, int], 
     return prose_doc, verse_doc, blocks, translations
 
 
+def _over_word_percent(
+    scripture_words: int,
+    total_words: int,
+    limit: float,
+    operator: str,
+) -> bool:
+    """Whether ``scripture_words / total_words * 100`` breaches `limit`.
+
+    The comparison is exact integer cross-multiplication against the limit's
+    integer ratio. Rounding is not applied here; callers round only when they
+    display the percentage. ``gte`` fails on the threshold. ``gt`` fails only
+    above it, which is how scripture-verify treats each publisher profile.
+    """
+
+    numer, denom = Fraction(limit).as_integer_ratio()
+    measured = scripture_words * 100 * denom
+    threshold = numer * total_words
+    if operator == "gte":
+        return measured >= threshold
+    return measured > threshold
+
+
 def assess(project: Project, *, profile: str | None = None) -> Report:
     """Delegate Scripture compliance and citation verification to scripture-verify."""
 
@@ -156,7 +179,10 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
     max_verses = resolved_profile.max_verses if resolved_profile else book.scripture.verse_limit
     max_percent = resolved_profile.max_percent if resolved_profile else book.scripture.word_percent_limit
 
-    # 1. Measure quoted verses and scripture words via scripture-verify on quoted blocks
+    # Quoted verses and surrounding prose are parsed once each. The full body is
+    # those two documents joined by a blank line, which adds no words and stops
+    # a quotation from being associated across the join, so the word total is
+    # the sum of the two parsed results.
     sv_quoted = check_compliance(
         verse_doc,
         str(book.path),
@@ -165,17 +191,6 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
         require_copyright=False,
         profile=resolved_profile,
     )
-    # 2. Measure total words across the full book body (without padding with copyright frontmatter)
-    full_body = "\n\n".join(part for part in (prose_doc, verse_doc) if part)
-    sv_body = check_compliance(
-        full_body,
-        str(book.path),
-        max_verses=999_999,
-        max_percent=None if resolved_profile else max_percent,
-        require_copyright=False,
-        profile=resolved_profile,
-    )
-    # 3. Validate Scripture references inside prose (SV101/SV102) through the public checker.
     sv_prose = check_compliance(
         prose_doc,
         str(book.path),
@@ -202,18 +217,16 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
             f"Scripture verse count {verse_count} exceeds the limit of {max_verses}."
         )
 
-    total_words = sv_body.total_words
+    total_words = sv_quoted.total_words + sv_prose.total_words
     scripture_words = sv_quoted.scripture_words
     if total_words == 0:
         percent = None
         words_ok = False
         errors.append("The book has no words to measure against the Scripture percentage cap.")
     else:
-        percent = round(scripture_words / total_words * 100, 2)
-        if resolved_profile is not None:
-            words_ok = not resolved_profile.is_over_percent(percent)
-        else:
-            words_ok = percent <= max_percent + 1e-9
+        percent = scripture_words / total_words * 100
+        operator = resolved_profile.percent_operator if resolved_profile is not None else "gt"
+        words_ok = not _over_word_percent(scripture_words, total_words, max_percent, operator)
         if not words_ok:
             errors.append(
                 f"Scripture is {percent:.2f}% of the book, above the {max_percent:g}% cap."

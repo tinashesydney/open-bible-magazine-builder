@@ -14,6 +14,13 @@
 | **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler, EPUB 3 exporter, and OSF v1 exporter |
 | **[covenant-explorer](https://github.com/tinashesydney/covenant-explorer)** | Interactive web workspace for any OSF v1 study |
 
+## What's New in v2.4
+
+- **Stable OSF ids.** Repeated citations no longer collide with a verse-range id. Natural passage ids and the study id are reserved first; a taken suffix becomes `…-occ-2`. Quotation percentages are compared unrounded, with the same boundary rules as scripture-verify 2.3.0.
+- **EPUB 3.3 and print contrast.** The cover is in the spine (`linear="no"`). The package `dir` follows the book language. Verse labels and word-card transliterations use the theme ink so every built-in theme clears WCAG AA 4.5:1. NFD Greek combining marks stay inside one run.
+- **Publication boundaries.** WeasyPrint can only read regular files inside the book (or the bundled fonts) and small image `data:` URLs. Book YAML and chapter frontmatter are capped before they are parsed. Symlinks that resolve outside the book are rejected. `--explorer-compatible` refuses an OSF file above 5,000,000 UTF-8 bytes. The generated EPUB identifier no longer depends on the directory path.
+- **scripture-verify 2.3.0.** `content_hash` uses that release's RFC 8785 JCS, including the tiny-decimal and subnormal vectors.
+
 ## What's New in v2.3
 
 - **EPUBCheck and Ace.** The EPUB stylesheet no longer uses `unicode-bidi`. Direction comes from `dir` on the element. Takeaway links inherit their box colour. Chapters, the table of contents, verse figures, and landmarks carry matching DPUB roles. `dcterms:conformsTo` is written only when `book.yaml` sets `conforms_to`.

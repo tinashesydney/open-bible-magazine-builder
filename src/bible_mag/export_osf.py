@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from dataclasses import dataclass
 
 from bible_mag.blocks import Note, Verse, WordCard, WordCards
 from bible_mag.errors import ProjectError
@@ -25,6 +27,9 @@ _REFERENCE_ERROR_CODES = {"SV101", "SV102", "SV401"}
 _REFERENCE_WARN_CODES = {"SV103"}
 _PERMISSION_ERROR_CODES = {"SV501", "SV502", "SV503", "SV505"}
 _PERMISSION_WARN_CODES = {"SV504"}
+
+# covenant-explorer rejects an OSF document above this UTF-8 size.
+EXPLORER_UTF8_LIMIT = 5_000_000
 
 
 def _slug(value: str) -> str:
@@ -136,23 +141,19 @@ def _translations_used(project: Project) -> list[str]:
     return found
 
 
-def _scripture_sources(project: Project) -> list[dict]:
+def _scripture_sources(project: Project, allocator: _IdAllocator | None = None) -> list[dict]:
     sources: list[dict] = []
-    seen: set[str] = set()
-    for label in _translations_used(project):
-        source_id = _slug(label)
-        if source_id in seen:
-            suffix = 2
-            while f"{source_id}-{suffix}" in seen:
-                suffix += 1
-            source_id = f"{source_id}-{suffix}"
-        seen.add(source_id)
+    labels = _translations_used(project)
+    fallback = not labels
+    if fallback:
+        labels = ["Scripture"]
+    for label in labels:
+        base = "scripture" if fallback else _slug(label)
+        source_id = allocator.allocate(base) if allocator is not None else base
         source = {"id": source_id, "label": label, "type": "scripture"}
         if project.book.edition:
             source["edition"] = project.book.edition
         sources.append(source)
-    if not sources:
-        sources.append({"id": "scripture", "label": "Scripture", "type": "scripture"})
     return sources
 
 
@@ -195,15 +196,82 @@ def _require_strongs(card: WordCard, location: str, findings: list) -> str:
     )
 
 
-def _allocate_id(used: dict[str, int], base: str) -> str:
-    """Return `base`, then `base-2`, `base-3`, for repeated identities."""
+class _IdAllocator:
+    """Issue unique OSF ids without colliding a repeat suffix with a range id.
 
-    key = base or "item"
-    seen = used.get(key, 0) + 1
-    used[key] = seen
-    if seen == 1:
-        return key
-    return f"{key}-{seen}"
+    Every natural passage id and the study id are reserved before any suffix
+    is chosen. A repeated citation keeps ``base-2`` when that string is free.
+    When the suffix is already a reserved passage or study id, the allocator
+    uses ``base-occ-2`` (then ``base-occ-3``, and so on).
+    """
+
+    def __init__(self, reserved: set[str]) -> None:
+        self.reserved = set(reserved)
+        self.used: set[str] = set()
+        self._counts: dict[str, int] = {}
+
+    def claim(self, ident: str) -> None:
+        self.used.add(ident)
+
+    def allocate(self, base: str) -> str:
+        key = base or "item"
+        seen = self._counts.get(key, 0) + 1
+        self._counts[key] = seen
+        if seen == 1 and key not in self.used:
+            chosen = key
+        else:
+            suffix = seen if seen > 1 else 2
+            numbered = f"{key}-{suffix}"
+            if numbered not in self.used and numbered not in self.reserved:
+                chosen = numbered
+            else:
+                chosen = self._occurrence(key, suffix)
+        self.used.add(chosen)
+        return chosen
+
+    def _occurrence(self, key: str, number: int) -> str:
+        while True:
+            candidate = f"{key}-occ-{number}"
+            if candidate not in self.used and candidate not in self.reserved:
+                return candidate
+            number += 1
+
+
+@dataclass
+class _PendingTopic:
+    base: str
+    number: str
+    title: str
+    summary: str
+
+
+@dataclass
+class _PendingPassage:
+    base: str
+    reference: str
+    identity: dict[str, str]
+    translation: str
+    text: str
+    deck: str
+    topic_index: int
+
+
+@dataclass
+class _PendingWord:
+    base: str
+    passage_index: int | None
+    card: WordCard
+    strong: str
+    role: str
+
+
+@dataclass
+class _PendingNote:
+    base: str
+    passage_index: int | None
+    topic_index: int
+    block: Note
+    edition: str
 
 
 def _passage_identity(reference: str) -> dict[str, str]:
@@ -240,11 +308,18 @@ def _passage_identity(reference: str) -> dict[str, str]:
     }
 
 
+def osf_document_text(study: dict) -> str:
+    """JSON text written for an OSF export, including the trailing newline."""
+
+    return json.dumps(study, indent=2, ensure_ascii=False) + "\n"
+
+
 def export_project_to_osf(
     project: Project,
     *,
     profile: str | None = None,
     skip_check: bool = False,
+    explorer_compatible: bool = False,
 ) -> dict:
     """Convert a loaded bible-mag Project into a validated OSF v1 dictionary."""
 
@@ -269,53 +344,39 @@ def export_project_to_osf(
     book = project.book
     study_id = book.book_id or _slug(book.title)
 
-    topics: list[dict] = []
-    passages: list[dict] = []
-    word_studies: list[dict] = []
-    rabbinic_notes: list[dict] = []
+    pending_topics: list[_PendingTopic] = []
+    pending_passages: list[_PendingPassage] = []
+    pending_words: list[_PendingWord] = []
+    pending_notes: list[_PendingNote] = []
     lexical_findings: list = []
-    used_ids: dict[str, int] = {}
-
     word_idx = 0
-    rabbinic_idx = 0
 
     for ch_num, chapter in enumerate(project.chapters, start=1):
-        topic_id = _allocate_id(used_ids, f"chapter-{_slug(chapter.title)}")
-        topics.append(
-            {
-                "id": topic_id,
-                "number": f"{ch_num:02d}",
-                "title": chapter.title or f"Chapter {ch_num}",
-                "summary": chapter.deck or "",
-                "themes": [],
-            }
+        topic_index = len(pending_topics)
+        pending_topics.append(
+            _PendingTopic(
+                base=f"chapter-{_slug(chapter.title)}",
+                number=f"{ch_num:02d}",
+                title=chapter.title or f"Chapter {ch_num}",
+                summary=chapter.deck or "",
+            )
         )
-        chapter_passage_ids: list[str] = []
+        last_passage: int | None = None
         for block in chapter.blocks:
             if isinstance(block, Verse):
                 identity = _passage_identity(block.reference)
-                pid = _allocate_id(used_ids, identity["slug"])
-                chapter_passage_ids.append(pid)
-                passage = {
-                    "id": pid,
-                    "topic_id": topic_id,
-                    "reference": block.reference,
-                    "book": identity["book"] or _book_from_ref(block.reference),
-                    "translation": block.translation or book.scripture.translation or "Public Domain",
-                    "title": block.reference,
-                    "lead": chapter.deck or "",
-                    "text": block.text.strip(),
-                    "themes": [],
-                    "location_ids": [],
-                    "word_bridge_ids": [],
-                    "rabbinic_ids": [],
-                    "parallel_ids": [],
-                }
-                if identity["osis"]:
-                    passage["osis"] = identity["osis"]
-                if identity["book_id"]:
-                    passage["book_id"] = identity["book_id"]
-                passages.append(passage)
+                last_passage = len(pending_passages)
+                pending_passages.append(
+                    _PendingPassage(
+                        base=identity["slug"],
+                        reference=block.reference,
+                        identity=identity,
+                        translation=block.translation or book.scripture.translation or "Public Domain",
+                        text=block.text.strip(),
+                        deck=chapter.deck or "",
+                        topic_index=topic_index,
+                    )
+                )
             elif isinstance(block, WordCards):
                 for card in block.cards:
                     location = f"{chapter.path.as_posix()}:{block.line}"
@@ -325,48 +386,115 @@ def export_project_to_osf(
                     strong = _require_strongs(card, location, card_findings)
                     word_idx += 1
                     role = "hebrew" if strong.startswith("H") else "new-testament"
-                    wid = _allocate_id(used_ids, f"w-{strong.lower()}-{_slug(card.transliteration or card.term)}")
-                    word_studies.append(
-                        {
-                            "id": wid,
-                            "title": f"{card.transliteration or card.term} ({strong})",
-                            "summary": card.meaning,
-                            "relationship_type": "lexical_root",
-                            "keywords": [k for k in (card.transliteration, card.term) if k],
-                            "passage_ids": list(chapter_passage_ids[-1:]),
-                            "steps": [
-                                {
-                                    "role": role,
-                                    "term": card.transliteration or card.term,
-                                    "script": card.term,
-                                    "transliteration": card.transliteration,
-                                    "strong": strong,
-                                    "gloss": card.meaning,
-                                    "references": [],
-                                }
-                            ],
-                        }
+                    pending_words.append(
+                        _PendingWord(
+                            base=f"w-{strong.lower()}-{_slug(card.transliteration or card.term)}",
+                            passage_index=last_passage,
+                            card=card,
+                            strong=strong,
+                            role=role,
+                        )
                     )
             elif isinstance(block, Note) and block.kind == "rabbis":
-                rabbinic_idx += 1
-                rid = _allocate_id(used_ids, f"r-{_slug(block.heading or block.source or 'note')}")
-                rabbinic_notes.append(
-                    {
-                        "id": rid,
-                        "heading": block.heading or "Rabbinic Note",
-                        "citation": block.source or block.heading or "Rabbinic tradition",
-                        "work": block.source or "Rabbinic Study Note",
-                        "edition": book.edition or "",
-                        "summary": block.body.strip(),
-                        "sefaria_url": "",
-                        "links": [],
-                        "passage_ids": list(chapter_passage_ids[-1:]),
-                        "topic_ids": [topic_id],
-                    }
+                pending_notes.append(
+                    _PendingNote(
+                        base=f"r-{_slug(block.heading or block.source or 'note')}",
+                        passage_index=last_passage,
+                        topic_index=topic_index,
+                        block=block,
+                        edition=book.edition or "",
+                    )
                 )
 
-    if not passages:
+    if not pending_passages:
         raise ProjectError("Cannot export OSF v1 study: book contains no :::verse blocks.")
+
+    reserved = {study_id, *(item.base for item in pending_passages)}
+    allocator = _IdAllocator(reserved)
+    allocator.claim(study_id)
+    # Passage ids are claimed before every other id so a repeated citation
+    # cannot take the natural id of a verse range, and relationships below
+    # are stored with those final ids.
+    passage_ids = [allocator.allocate(item.base) for item in pending_passages]
+    topic_ids = [allocator.allocate(item.base) for item in pending_topics]
+
+    topics = [
+        {
+            "id": topic_ids[index],
+            "number": item.number,
+            "title": item.title,
+            "summary": item.summary,
+            "themes": [],
+        }
+        for index, item in enumerate(pending_topics)
+    ]
+    passages: list[dict] = []
+    for index, item in enumerate(pending_passages):
+        identity = item.identity
+        passage = {
+            "id": passage_ids[index],
+            "topic_id": topic_ids[item.topic_index],
+            "reference": item.reference,
+            "book": identity["book"] or _book_from_ref(item.reference),
+            "translation": item.translation,
+            "title": item.reference,
+            "lead": item.deck,
+            "text": item.text,
+            "themes": [],
+            "location_ids": [],
+            "word_bridge_ids": [],
+            "rabbinic_ids": [],
+            "parallel_ids": [],
+        }
+        if identity["osis"]:
+            passage["osis"] = identity["osis"]
+        if identity["book_id"]:
+            passage["book_id"] = identity["book_id"]
+        passages.append(passage)
+
+    word_studies = []
+    for item in pending_words:
+        linked = [] if item.passage_index is None else [passage_ids[item.passage_index]]
+        card = item.card
+        word_studies.append(
+            {
+                "id": allocator.allocate(item.base),
+                "title": f"{card.transliteration or card.term} ({item.strong})",
+                "summary": card.meaning,
+                "relationship_type": "lexical_root",
+                "keywords": [key for key in (card.transliteration, card.term) if key],
+                "passage_ids": linked,
+                "steps": [
+                    {
+                        "role": item.role,
+                        "term": card.transliteration or card.term,
+                        "script": card.term,
+                        "transliteration": card.transliteration,
+                        "strong": item.strong,
+                        "gloss": card.meaning,
+                        "references": [],
+                    }
+                ],
+            }
+        )
+    rabbinic_notes = []
+    for item in pending_notes:
+        block = item.block
+        linked = [] if item.passage_index is None else [passage_ids[item.passage_index]]
+        rabbinic_notes.append(
+            {
+                "id": allocator.allocate(item.base),
+                "heading": block.heading or "Rabbinic Note",
+                "citation": block.source or block.heading or "Rabbinic tradition",
+                "work": block.source or "Rabbinic Study Note",
+                "edition": item.edition,
+                "summary": block.body.strip(),
+                "sefaria_url": "",
+                "links": [],
+                "passage_ids": linked,
+                "topic_ids": [topic_ids[item.topic_index]],
+            }
+        )
 
     dimensions = evidence_dimensions(
         report,
@@ -396,7 +524,7 @@ def export_project_to_osf(
         "edition": book.edition or "2.0",
         "language": book.language or "en",
         "summary": book.subtitle or f"Exported from {book.title} via open-bible-magazine-builder.",
-        "sources": _scripture_sources(project),
+        "sources": _scripture_sources(project, allocator),
         "evidence": {
             "verifier": "scripture-verify",
             "verifier_version": sv_version,
@@ -432,4 +560,10 @@ def export_project_to_osf(
     if problems:
         detail = "; ".join(finding.message for finding in problems)
         raise ProjectError(f"OSF validation failed: {detail}")
+    if explorer_compatible:
+        size = len(osf_document_text(study).encode("utf-8"))
+        if size > EXPLORER_UTF8_LIMIT:
+            raise ProjectError(
+                f"OSF export is {size} UTF-8 bytes, above the covenant-explorer limit of {EXPLORER_UTF8_LIMIT}."
+            )
     return study

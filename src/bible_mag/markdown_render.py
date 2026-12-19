@@ -25,8 +25,12 @@ _HEBREW = re.compile(
     r"(?:[\u034F\u0590-\u05FF\u200C\u200D\uFB1D-\uFB4F\s\u05BE\u05C0\u05C3\u05F3\u05F4]*"
     r"[\u0590-\u05FF\uFB1D-\uFB4F])?"
 )
+# Combining marks (U+0300–U+036F) stay inside the run so NFD Greek, where the
+# accent is a separate code point after the letter, is not split.
 _GREEK = re.compile(
-    r"[\u0370-\u03FF\u1F00-\u1FFF](?:[\u0370-\u03FF\u1F00-\u1FFF\s]*[\u0370-\u03FF\u1F00-\u1FFF])?"
+    r"[\u0370-\u03FF\u1F00-\u1FFF][\u0300-\u036F]*"
+    r"(?:[\u0370-\u03FF\u1F00-\u1FFF][\u0300-\u036F]*"
+    r"|\s+[\u0370-\u03FF\u1F00-\u1FFF][\u0300-\u036F]*)*"
 )
 _TAG = re.compile(r"(<[^>]+>)")
 

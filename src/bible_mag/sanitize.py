@@ -1,10 +1,18 @@
-"""Allowlist sanitizer for publication HTML and XHTML."""
+"""Allowlist sanitizer for publication HTML, XHTML, and external SVG."""
 
 from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
+
+try:
+    from defusedxml.ElementTree import fromstring as _safe_xml
+except ImportError:  # pragma: no cover - defusedxml is a required dependency
+    _safe_xml = None
+
+_SVG_DROP = {"script", "foreignobject", "iframe", "object", "handler", "set"}
 
 # Paired elements are removed with their contents. An unclosed script, iframe,
 # or object would otherwise swallow the rest of the chapter when a browser or
@@ -78,6 +86,25 @@ _ALLOWED = {
 
 _VOID = {"br", "hr", "img"}
 
+# HTML void elements have no end tag. Counting one of them as an open
+# "drop with contents" element swallows the rest of the fragment.
+_HTML_VOID = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
+
 _GLOBAL_ATTRS = {"id", "class"}
 _TAG_ATTRS = {
     "a": {"href", "title"},
@@ -89,30 +116,137 @@ _TAG_ATTRS = {
 }
 
 
+def strip_controls(value: str) -> str:
+    """Remove C0 controls and whitespace before a scheme check.
+
+    A tab or newline inside ``java\\tscript:`` must not survive long enough
+    to be read as a different scheme from the characters that remain.
+    """
+
+    return "".join(
+        char
+        for char in (value or "")
+        if not (ord(char) < 0x20 or ord(char) == 0x7F or char.isspace())
+    )
+
+
+def _has_scheme(value: str) -> bool:
+    head = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    return ":" in head
+
+
+def _token_ok(value: str) -> bool:
+    return bool(value) and not any(char in value for char in ('"', "'", "<", ">", "\\"))
+
+
 def _safe_url(value: str) -> bool:
-    stripped = (value or "").strip()
-    if not stripped:
+    """Allow ``http``, ``https``, ``mailto``, a fragment, or a relative path.
+
+    C0 controls and whitespace are removed first, so ``java&#9;script:`` is
+    judged as ``javascript:``. ``file:``, ``smb:``, and UNC paths are rejected.
+    """
+
+    cleaned = strip_controls(value)
+    if not cleaned:
         return False
-    lowered = stripped.lower()
-    if lowered.startswith(("javascript:", "data:", "vbscript:")):
+    lowered = cleaned.lower()
+    if "\\" in cleaned or lowered.startswith("//"):
         return False
-    if any(char in stripped for char in ("\n", "\r", "\x00")):
+    if lowered.startswith("#"):
+        fragment = cleaned[1:]
+        return bool(fragment) and not any(char in fragment for char in ("#", "?", "/"))
+    if lowered.startswith(("https://", "http://", "mailto:")):
+        return _token_ok(cleaned)
+    if _has_scheme(cleaned):
+        return False
+    return _token_ok(cleaned)
+
+
+def is_safe_link(value: str) -> bool:
+    """Publication links use :func:`_safe_url`."""
+
+    return _safe_url(value)
+
+
+def is_safe_image_src(value: str) -> bool:
+    """Embedded images are project-relative paths. Remote and ``data:`` URLs are not."""
+
+    cleaned = strip_controls(value)
+    if not _token_ok(cleaned):
+        return False
+    lowered = cleaned.lower()
+    if lowered.startswith(("#", "/", "\\")) or lowered.startswith("//"):
+        return False
+    if _has_scheme(cleaned):
         return False
     return True
 
 
-def _keep_attr(tag: str, name: str, value: str) -> bool:
+def _kept_value(tag: str, name: str, value: str) -> str | None:
     key = name.lower()
     if key.startswith("on"):
-        return False
+        return None
     allowed = _GLOBAL_ATTRS | _TAG_ATTRS.get(tag, set())
     if key not in allowed:
-        return False
-    if key == "href" and not _safe_url(value):
-        return False
-    if key == "src" and not _safe_url(value):
-        return False
-    return True
+        return None
+    if key == "href":
+        cleaned = strip_controls(value)
+        return cleaned if _safe_url(cleaned) else None
+    if key == "src":
+        cleaned = strip_controls(value)
+        return cleaned if is_safe_image_src(cleaned) else None
+    return value
+
+
+def _local_name(tag: str) -> str:
+    if tag.startswith("{"):
+        return tag.rsplit("}", 1)[-1]
+    return tag
+
+
+def _external_svg_reference(value: str) -> bool:
+    cleaned = strip_controls(value)
+    return not cleaned.startswith("#") or ":" in cleaned[1:]
+
+
+def sanitize_svg(data: bytes) -> bytes:
+    """Return `data` with active content and external references removed.
+
+    A DTD or entity declaration is rejected. ``script``, ``foreignObject``,
+    ``on*`` handlers, and external ``href`` / ``xlink:href`` values are dropped.
+    """
+
+    if _safe_xml is None:
+        raise ValueError("defusedxml is required to sanitize SVG.")
+    lowered = data.lower()
+    if b"<!doctype" in lowered or b"<!entity" in lowered:
+        raise ValueError("SVG DTD and entity declarations are not allowed.")
+    try:
+        root = _safe_xml(data)
+    except Exception as exc:
+        raise ValueError(f"SVG is not safe XML: {exc}") from exc
+    _scrub_svg(root)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _scrub_svg(element: ET.Element) -> None:
+    for child in list(element):
+        if _local_name(child.tag).lower() in _SVG_DROP:
+            element.remove(child)
+            continue
+        _scrub_svg_attrs(child)
+        _scrub_svg(child)
+    _scrub_svg_attrs(element)
+
+
+def _scrub_svg_attrs(element: ET.Element) -> None:
+    for attr in list(element.attrib):
+        local = _local_name(attr).lower()
+        if local.startswith("on"):
+            del element.attrib[attr]
+            continue
+        if local == "href" and _external_svg_reference(element.attrib[attr]):
+            del element.attrib[attr]
 
 
 class _Allowlist(HTMLParser):
@@ -130,21 +264,27 @@ class _Allowlist(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._start(tag, attrs, void=True)
 
+    def close(self) -> None:
+        super().close()
+        self._drop_depth = 0
+
     def _start(self, tag: str, attrs: list[tuple[str, str | None]], *, void: bool) -> None:
         name = tag.lower()
         if name in _DROP_WITH_CONTENTS:
-            if not void:
+            # A void tag such as <meta> or <link> has no end tag. Do not open
+            # a drop region that would discard the rest of the fragment.
+            if not void and name not in _HTML_VOID:
                 self._drop_depth += 1
             return
         if self._drop_depth:
             return
         if name not in _ALLOWED:
             return
-        kept = [
-            (key, value if value is not None else "")
-            for key, value in attrs
-            if _keep_attr(name, key, value if value is not None else "")
-        ]
+        kept: list[tuple[str, str]] = []
+        for key, raw in attrs:
+            cleaned = _kept_value(name, key, raw if raw is not None else "")
+            if cleaned is not None:
+                kept.append((key, cleaned))
         rendered = "".join(
             f" {escape(key.lower())}={quoteattr(value)}" for key, value in kept
         )

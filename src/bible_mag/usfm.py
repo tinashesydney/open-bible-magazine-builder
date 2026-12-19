@@ -7,6 +7,7 @@ import a USFM library.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -16,22 +17,44 @@ from bible_mag.osis import usfm_book_name
 _MARKER = re.compile(r"^\\([A-Za-z0-9]+)\b[ \t]?(.*)$")
 _CHAPTER = re.compile(r"^(\d+)")
 _VERSE = re.compile(r"^(\d+)(?:\s+(.*))?$")
+_MD_META = str.maketrans(
+    {
+        "\\": "\\\\",
+        "`": "\\`",
+        "*": "\\*",
+        "_": "\\_",
+        "[": "\\[",
+        "]": "\\]",
+        "{": "\\{",
+        "}": "\\}",
+    }
+)
 
 
-def usfm_to_markdown(text: str) -> str:
-    """Return chapter Markdown with ``:::verse`` blocks for `text`."""
+def usfm_to_markdown(text: str, warnings: list[str] | None = None) -> str:
+    """Return chapter Markdown with ``:::verse`` blocks for `text`.
+
+    ``\\p`` is paragraph formatting. It does not end the verse that is open,
+    so the words after ``\\v 1 First words`` / ``\\p more words`` stay with
+    verse 1. Text on a marker this importer does not treat as Scripture is
+    kept as prose and named in a warning instead of being dropped.
+    """
 
     book = "Scripture"
     chapter: int | None = None
-    blocks: list[tuple[int, list[tuple[int, str]], bool]] = []
+    blocks: list[tuple[int, list[str], list[tuple[int, str]], bool]] = []
     verses: list[tuple[int, str]] = []
+    loose: list[str] = []
     poetry = False
     pending: list[str] = []
     current_verse: int | None = None
+    found_warnings: list[str] = []
 
     def flush_verse() -> None:
         nonlocal pending, current_verse
         if current_verse is None:
+            if pending:
+                loose.extend(part.strip() for part in pending if part.strip())
             pending = []
             return
         body = " ".join(part.strip() for part in pending if part.strip()).strip()
@@ -40,15 +63,26 @@ def usfm_to_markdown(text: str) -> str:
         current_verse = None
 
     def flush_block() -> None:
-        nonlocal verses, poetry
+        nonlocal verses, poetry, loose
         flush_verse()
-        if chapter is None or not verses:
+        prose = [part for part in loose if part.strip()]
+        if chapter is None or (not verses and not prose):
             verses = []
+            loose = []
             poetry = False
             return
-        blocks.append((chapter, verses, poetry))
+        blocks.append((chapter, prose, verses, poetry))
         verses = []
+        loose = []
         poetry = False
+
+    def keep_text(rest: str) -> None:
+        if not rest:
+            return
+        if current_verse is not None:
+            pending.append(rest)
+        else:
+            loose.append(rest)
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -56,8 +90,7 @@ def usfm_to_markdown(text: str) -> str:
             continue
         match = _MARKER.match(line)
         if match is None:
-            if current_verse is not None:
-                pending.append(line)
+            keep_text(line)
             continue
         marker = match.group(1).lower()
         rest = match.group(2).strip()
@@ -82,21 +115,21 @@ def usfm_to_markdown(text: str) -> str:
                 pending.append(verse_match.group(2))
             continue
         if marker == "p":
-            flush_block()
             poetry = False
-            if rest and current_verse is None:
-                pending.append(rest)
+            keep_text(rest)
             continue
         if marker == "q" or marker.startswith("q") and marker[1:].isdigit():
             poetry = True
-            if rest:
-                if current_verse is None:
-                    pending.append(rest)
-                else:
-                    pending.append(rest)
+            keep_text(rest)
             continue
-        # Other markers are ignored. Their trailing text is not Scripture.
+        if rest:
+            found_warnings.append(
+                f"USFM marker \\{match.group(1)} is not supported; its text was kept as prose."
+            )
+            keep_text(rest)
     flush_block()
+    if warnings is not None:
+        warnings.extend(found_warnings)
 
     if not blocks:
         raise ProjectError("USFM file has no \\c and \\v markers to import.")
@@ -104,19 +137,27 @@ def usfm_to_markdown(text: str) -> str:
     title = book if len({item[0] for item in blocks}) > 1 else f"{book} {blocks[0][0]}"
     parts = [
         "---",
-        f"title: {title}",
+        f"title: {json.dumps(title, ensure_ascii=False)}",
         "deck: Imported from USFM",
         "---",
         "",
     ]
+    for note in found_warnings:
+        parts.append(f"> {note}")
+        parts.append("")
     last_chapter: int | None = None
-    for number, verse_rows, is_poetry in blocks:
+    for number, prose_rows, verse_rows, is_poetry in blocks:
         if last_chapter != number and len(blocks) > 1:
             parts.append(f"## Chapter {number}")
             parts.append("")
         last_chapter = number
+        for paragraph in prose_rows:
+            parts.append(_escape_imported(paragraph))
+            parts.append("")
+        if not verse_rows:
+            continue
         reference = _reference(book, number, [row[0] for row in verse_rows])
-        body = _verse_body(verse_rows, poetry=is_poetry)
+        body = _escape_imported(_verse_body(verse_rows, poetry=is_poetry))
         parts.append(f":::verse {reference}")
         parts.append(body)
         parts.append(":::")
@@ -131,7 +172,7 @@ def import_usfm_file(path: Path) -> str:
     if not path.is_file():
         raise ProjectError(f"USFM file not found: {path}")
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise ProjectError(f"Could not read {path}: {exc}") from exc
     return usfm_to_markdown(text)
@@ -141,11 +182,32 @@ def _reference(book: str, chapter: int, numbers: list[int]) -> str:
     ordered = sorted(set(numbers))
     if not ordered:
         return f"{book} {chapter}"
-    if ordered == list(range(ordered[0], ordered[-1] + 1)):
-        if ordered[0] == ordered[-1]:
-            return f"{book} {chapter}:{ordered[0]}"
+    if len(ordered) == 1:
+        return f"{book} {chapter}:{ordered[0]}"
+    # Contiguous verses are a span. Comparing the ends avoids materializing
+    # range(start, end), which is unbounded for a large verse number.
+    if ordered[-1] - ordered[0] + 1 == len(ordered):
         return f"{book} {chapter}:{ordered[0]}-{ordered[-1]}"
     return f"{book} {chapter}:" + ",".join(str(number) for number in ordered)
+
+
+def _escape_imported(text: str) -> str:
+    """Keep imported scripture from being read as Markdown or a directive.
+
+    A line that begins with ``:::`` would close or open a bible-mag directive.
+    Markdown metacharacters are escaped so emphasis, links, and headings in
+    the source text stay literal.
+    """
+
+    lines: list[str] = []
+    for line in text.splitlines():
+        escaped = line.translate(_MD_META)
+        indent = len(escaped) - len(escaped.lstrip(" "))
+        body = escaped[indent:]
+        if body.startswith(":::") or body.startswith("#"):
+            body = "\\" + body
+        lines.append((" " * indent) + body)
+    return "\n".join(lines)
 
 
 def _verse_body(rows: list[tuple[int, str]], *, poetry: bool) -> str:
