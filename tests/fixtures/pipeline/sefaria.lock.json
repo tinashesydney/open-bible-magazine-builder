@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "generator": "scripture-verify/2.4.0",
+  "entries": {
+    "shabbat 31a": {
+      "query": "Shabbat 31a",
+      "status": "verified",
+      "canonical": "Shabbat 31a",
+      "url": "https://www.sefaria.org/Shabbat.31a",
+      "message": "Locked for offline audit.",
+      "language": "en"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+id: pipeline-study
+title: Pipeline Study
+subtitle: Offline export check
+language: en
+date: "2026-12-19"
+edition: Draft
+scripture:
+  translation: KJV
+  verse_limit: 1000
+  word_percent_limit: 50
+  copyright_notice: |
+    Scripture quotations marked KJV are from the King James Version, which is in the public domain.
+chapters:
+  - chapters/01.md

@@ -8,7 +8,8 @@ from bible_mag.compliance import Report
 from bible_mag.load import Project, load_project
 from bible_mag.preflight import atomic_publish, preflight
 from bible_mag.render import render_html
-from bible_mag.renderers import Renderer, WeasyPrintRenderer
+from bible_mag.presets import get_preset
+from bible_mag.renderers import Renderer, WeasyPrintRenderer, supported_pdf_variants
 
 
 def prepare(
@@ -17,6 +18,7 @@ def prepare(
     skip_check: bool = False,
     preset: str | None = None,
     profile: str | None = None,
+    allow_failing_evidence: bool = False,
 ) -> tuple[Project, Report, str]:
     """Load a project, assess it, and render HTML.
 
@@ -30,6 +32,7 @@ def prepare(
         project,
         profile=profile or project.book.profile or None,
         skip_check=skip_check,
+        allow_failing_evidence=allow_failing_evidence,
     )
     chosen = preset or project.book.preset or "a4"
     return project, report, render_html(project, preset=chosen)
@@ -45,6 +48,7 @@ def build_pdf(
     preset: str | None = None,
     pdf_variant: str | None = None,
     profile: str | None = None,
+    allow_failing_evidence: bool = False,
 ) -> Report:
     """Write a print-ready A4 PDF. Returns the compliance report.
 
@@ -56,15 +60,29 @@ def build_pdf(
         skip_check=skip_check,
         preset=preset,
         profile=profile,
+        allow_failing_evidence=allow_failing_evidence,
     )
     output = Path(output)
     engine = renderer if renderer is not None else WeasyPrintRenderer()
     base_url = Path(book_path).resolve().parent
+    page = get_preset(preset or _project.book.preset or "a4")
+
     def _render(temporary: Path) -> None:
-        if pdf_variant:
+        if isinstance(engine, WeasyPrintRenderer):
+            # Screen presets have no bleed. Tagged PDF/UA is their default.
+            # Bleed presets stay untagged unless the caller names a variant,
+            # so a print PDF/X job is not rewritten as PDF/UA.
+            screen = page.bleed_top == "0" and page.bleed_outer == "0" and page.bleed_bottom == "0"
+            chosen = pdf_variant or (
+                "pdf/ua-1" if screen and "pdf/ua-1" in supported_pdf_variants() else None
+            )
+            if chosen:
+                engine.render(document, temporary, base_url=base_url, pdf_variant=chosen)
+                return
+        elif pdf_variant:
             engine.render(document, temporary, base_url=base_url, pdf_variant=pdf_variant)
-        else:
-            engine.render(document, temporary, base_url=base_url)
+            return
+        engine.render(document, temporary, base_url=base_url)
 
     atomic_publish(output, _render)
     if html_path is not None:

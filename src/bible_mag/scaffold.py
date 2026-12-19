@@ -27,8 +27,8 @@ theme: {theme}
 preset: {preset}
 profile: {profile}
 language: en
-header: {title}
-footer: Open Bible Studies · {title}
+header: {header}
+footer: {footer}
 cover_note: |
   {cover_note}
 # theme_overrides:
@@ -61,13 +61,11 @@ been read aloud for centuries. This chapter does the second. The point of the
 page is to show the furniture of a teaching book: a Scripture panel, a word
 card, a study note, and a picture made of type.
 
-:::verse John 1:1-3 (KJV)
-In the beginning was the Word, and the Word was with God, and the Word was God.
-The same was in the beginning with God. All things were made by him; and without
-him was not any thing made that was made.
+:::verse John 1:1-3 (__TRANSLATION__)
+__JOHN__
 :::
 
-The quotation is public domain. The sentences around it are the teaching. That
+__NOTE__ The sentences around it are the teaching. That
 proportion is the whole of the compliance check this project will run: count
 the verses you quoted, then ask whether the Scripture has become most of the book.
 
@@ -111,9 +109,8 @@ The second chapter is here so a new book already has a table of contents worth
 turning. Psalm 23 is short, familiar, and in the public domain. The notes beside
 it are original to this scaffold. Replace them.
 
-:::verse Psalm 23:1-2 | KJV
-The LORD is my shepherd; I shall not want. He maketh me to lie down in green
-pastures: he leadeth me beside the still waters.
+:::verse Psalm 23:1-2 | __TRANSLATION__
+__PSALM__
 :::
 
 :::rabbis
@@ -168,8 +165,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install WeasyPrint system libraries
@@ -185,10 +182,76 @@ jobs:
 """
 
 
+_YAML_BOOL = frozenset(
+    {"y", "n", "yes", "no", "true", "false", "on", "off", "null", "~"}
+)
+
+
 def _yaml_plain(value: str) -> str:
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'_-]*", value or ""):
-        return value
-    return json.dumps(value, ensure_ascii=False)
+    """Quote scalars YAML 1.1 would read as booleans, numbers, or broken mappings.
+
+    ``On``, ``No``, ``Yes``, and ``2026`` are not strings when they are left
+    bare. ``A Study: Grace`` is not a legal plain scalar because of ``: ``.
+    """
+
+    text = value or ""
+    plain = bool(text) and re.fullmatch(r"[A-Za-z][A-Za-z0-9 .'_-]*", text) is not None
+    if (
+        not plain
+        or text.lower() in _YAML_BOOL
+        or ": " in text
+        or re.fullmatch(r"[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", text)
+        or re.fullmatch(r"\d{4}-\d{2}-\d{2}", text)
+    ):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+_JOHN_KJV = (
+    "In the beginning was the Word, and the Word was with God, and the Word was God. "
+    "The same was in the beginning with God. All things were made by him; and without "
+    "him was not any thing made that was made."
+)
+_JOHN_ASV = (
+    "In the beginning was the Word, and the Word was with God, and the Word was God. "
+    "The same was in the beginning with God. All things were made through him; and without "
+    "him was not anything made that hath been made."
+)
+_PSALM_KJV = (
+    "The LORD is my shepherd; I shall not want. He maketh me to lie down in green "
+    "pastures: he leadeth me beside the still waters."
+)
+_PSALM_ASV = (
+    "Jehovah is my shepherd; I shall not want. He maketh me to lie down in green "
+    "pastures; He leadeth me beside still waters."
+)
+
+
+def _sample_chapters(translation: str) -> tuple[str, str]:
+    label = translation or "KJV"
+    folded = label.upper()
+    if folded == "ASV":
+        john, psalm = _JOHN_ASV, _PSALM_ASV
+        note = "The quotation is the American Standard Version, which is in the public domain."
+    elif folded == "KJV":
+        john, psalm = _JOHN_KJV, _PSALM_KJV
+        note = "The quotation is public domain."
+    else:
+        john = f"Replace this sentence with the {label} text of John 1:1-3."
+        psalm = f"Replace this sentence with the {label} text of Psalm 23:1-2."
+        note = f"Replace the sample quotation with {label} wording you have permission to print."
+    tokens = {
+        "__TRANSLATION__": label,
+        "__JOHN__": john,
+        "__PSALM__": psalm,
+        "__NOTE__": note,
+    }
+    chapter_one = CHAPTER_ONE
+    chapter_two = CHAPTER_TWO
+    for key, value in tokens.items():
+        chapter_one = chapter_one.replace(key, value)
+        chapter_two = chapter_two.replace(key, value)
+    return chapter_one, chapter_two
 
 
 def _slug(value: str) -> str:
@@ -237,20 +300,23 @@ def init_project(
         BOOK_YAML.format(
             theme=theme,
             title=_yaml_plain(book_title),
+            header=_yaml_plain(book_title),
+            footer=_yaml_plain(f"Open Bible Studies · {book_title}"),
             author=_yaml_plain(book_author),
             translation=_yaml_plain(book_translation),
             preset=book_preset,
             profile=_yaml_plain(book_profile) if book_profile else '""',
             book_id=_slug(book_title),
             identifier=f"urn:uuid:{uuid.uuid4()}",
-            date=source_datetime().date().isoformat(),
+            date=_yaml_plain(source_datetime().date().isoformat()),
             cover_note=f"Scripture quotations marked {book_translation}",
             copyright_notice=copyright_notice,
         ),
         encoding="utf-8",
     )
-    (chapters / "01-the-opening.md").write_text(CHAPTER_ONE, encoding="utf-8")
-    (chapters / "02-a-word-to-keep.md").write_text(CHAPTER_TWO, encoding="utf-8")
+    chapter_one, chapter_two = _sample_chapters(book_translation)
+    (chapters / "01-the-opening.md").write_text(chapter_one, encoding="utf-8")
+    (chapters / "02-a-word-to-keep.md").write_text(chapter_two, encoding="utf-8")
     (directory / ".gitignore").write_text(_GITIGNORE, encoding="utf-8")
     if ci == "github":
         workflow = directory / ".github" / "workflows"

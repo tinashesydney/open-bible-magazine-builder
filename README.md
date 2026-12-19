@@ -14,6 +14,15 @@
 | **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler, EPUB 3 exporter, and OSF v1 exporter |
 | **[covenant-explorer](https://github.com/tinashesydney/covenant-explorer)** | Interactive web workspace for any OSF v1 study |
 
+## What's New in v2.5
+
+- **Accurate provenance.** A passage keeps the translation it names. When a study quotes more than one translation, `rights.scripture_translation` is `mixed` and each passage records its own label. Unknown provenance fails with `file:line` instead of being recorded as Public Domain. A rabbinic note does not inherit `book.edition`.
+- **One OSF encoding.** Text is normalized to Unicode NFC before `content_hash`. The export is encoded once, checked against the 5,000,000 byte and 32-level limits, validated, and written with `os.replace`.
+- **PDF/UA.** Chapter titles are headings, pages have bookmarks, `/Lang` follows `book.yaml`, and WeasyPrint writes `pdf/ua-1` when that variant is available. Images need an `alt` attribute (`alt=""` for decorative).
+- **`bible-mag doctor`.** Reports WeasyPrint, Hebrew and Greek font coverage, and the scripture-verify version. Manifest errors include `file:line:col` and a suggestion, and a failed `check` or `export` prints the next command.
+- **Pinned actions.** Third-party GitHub Actions are pinned to commit SHAs, including the workflow `bible-mag init --ci github` writes. Dependabot checks them weekly.
+- **scripture-verify 2.5.0.** Evidence dimensions come from that release's `derive_dimensions`. CI installs commit `0f5b9324629606a9fec6e2a20cd8514b2bc57f96`.
+
 ## What's New in v2.4
 
 - **Stable OSF ids.** Repeated citations no longer collide with a verse-range id. Natural passage ids and the study id are reserved first; a taken suffix becomes `…-occ-2`. Quotation percentages are compared unrounded, with the same boundary rules as scripture-verify 2.3.0.

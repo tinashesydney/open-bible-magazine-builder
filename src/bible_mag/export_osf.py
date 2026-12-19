@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 
 from bible_mag.blocks import Note, Verse, WordCard, WordCards
 from bible_mag.errors import ProjectError
@@ -19,17 +21,16 @@ from bible_mag.repro import source_stamp
 # accept `G3056x` as `G3056` and hide the malformed tail.
 _STRONGS_ID = re.compile(r"([HG])0*(\d+)")
 
-# scripture-verify emits SV304 for the Greek denylist (including G2717).
-# Malformed numbers such as G3056x come back as errors without a code.
-# SV305 is accepted when a verifier build assigns it to that malformed case.
-_LEXICAL_ERROR_CODES = {"SV301", "SV302", "SV304", "SV305", ""}
-_REFERENCE_ERROR_CODES = {"SV101", "SV102", "SV401"}
-_REFERENCE_WARN_CODES = {"SV103"}
-_PERMISSION_ERROR_CODES = {"SV501", "SV502", "SV503", "SV505"}
-_PERMISSION_WARN_CODES = {"SV504"}
-
 # covenant-explorer rejects an OSF document above this UTF-8 size.
 EXPLORER_UTF8_LIMIT = 5_000_000
+# scripture-verify rejects nesting deeper than this many containers.
+OSF_MAX_DEPTH = 32
+
+# OSF v1 `rights.scripture_translation` is one string, not a list. When the
+# passages do not share a label, the document uses this value and each
+# passage keeps its own `translation`. It is not a claim that the text is
+# public domain.
+MIXED_SCRIPTURE_TRANSLATION = "mixed"
 
 
 def _slug(value: str) -> str:
@@ -63,67 +64,55 @@ def _code_and_severity(finding) -> tuple[str, str]:
     return str(getattr(finding, "code", "") or ""), str(getattr(finding, "severity", "") or "")
 
 
-def _status_from_findings(
-    findings,
-    *,
-    checked: bool,
-    error_codes: set[str],
-    warn_codes: set[str] | None = None,
-) -> str:
-    """Fold one evidence dimension from checker output.
+def _as_finding(item):
+    """Adapt a dict or checker object to the Finding shape ``derive_dimensions`` reads."""
 
-    Unperformed checks stay `not_checked`. `pass` is returned only when the
-    check ran and produced none of the listed failures.
-    """
+    from scripture_verify.models import Finding
 
-    if not checked:
-        return "not_checked"
-    warnings = warn_codes or set()
-    saw_warn = False
-    for finding in findings:
-        code, severity = _code_and_severity(finding)
-        if severity == "error" and code in error_codes:
-            return "fail"
-        if severity in {"warning", "warn"} and code in warnings:
-            saw_warn = True
-    return "warn" if saw_warn else "pass"
+    if isinstance(item, Finding):
+        return item
+    if isinstance(item, dict):
+        code = str(item.get("code") or "")
+        severity = str(item.get("severity") or "")
+        message = str(item.get("message") or "")
+        verifier = str(item.get("verifier") or "scripture")
+    else:
+        code = str(getattr(item, "code", "") or "")
+        severity = str(getattr(item, "severity", "") or "")
+        message = str(getattr(item, "message", "") or "")
+        verifier = str(getattr(item, "verifier", "") or "scripture")
+    return Finding(verifier=verifier, severity=severity, message=message, code=code)
 
 
 def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> dict[str, str]:
-    """Build OSF evidence dimensions from independent check results.
+    """Build OSF evidence dimensions with scripture-verify's ``derive_dimensions``.
 
-    Reference and permissions come from the scripture-verify compliance report.
-    Lexical status comes only from Strong's checks on word cards. Quotation
-    text is not compared with an edition corpus, and no source-availability
-    probe is run, so those dimensions stay `not_checked`.
+    Scripture findings score reference and permissions. Strong's findings score
+    lexical status only when word cards were checked. Quotation text is not
+    compared with an edition, and no Sefaria probe is run, so those dimensions
+    stay ``not_checked``. A book that misses its own verse, percentage, or
+    copyright gate still records ``permissions_status: fail``. An error with
+    no catalog code still fails the lexical dimension.
     """
 
-    reference_findings = report.verifier_findings
-    if report.verses_ok and report.words_ok and report.copyright_notice_present:
-        permissions = _status_from_findings(
-            reference_findings,
-            checked=True,
-            error_codes=_PERMISSION_ERROR_CODES,
-            warn_codes=_PERMISSION_WARN_CODES,
-        )
-    else:
-        permissions = "fail"
-    return {
-        "reference_exists": _status_from_findings(
-            reference_findings,
-            checked=True,
-            error_codes=_REFERENCE_ERROR_CODES,
-            warn_codes=_REFERENCE_WARN_CODES,
-        ),
-        "quotation_match": "not_checked",
-        "lexical_occurrence": _status_from_findings(
-            lexical_findings,
-            checked=lexical_checked,
-            error_codes=_LEXICAL_ERROR_CODES,
-        ),
-        "permissions_status": permissions,
-        "source_availability": "not_checked",
-    }
+    from scripture_verify import derive_dimensions
+
+    findings = [_as_finding(item) for item in list(report.verifier_findings) + list(lexical_findings)]
+    dimensions = derive_dimensions(
+        findings,
+        scripture=True,
+        sefaria=False,
+        strongs=lexical_checked,
+        offline=False,
+    )
+    if not (report.verses_ok and report.words_ok and report.copyright_notice_present):
+        dimensions["permissions_status"] = "fail"
+    if lexical_checked and any(
+        severity == "error" and not code
+        for code, severity in (_code_and_severity(item) for item in lexical_findings)
+    ):
+        dimensions["lexical_occurrence"] = "fail"
+    return dimensions
 
 
 def _translations_used(project: Project) -> list[str]:
@@ -150,10 +139,7 @@ def _scripture_sources(project: Project, allocator: _IdAllocator | None = None) 
     for label in labels:
         base = "scripture" if fallback else _slug(label)
         source_id = allocator.allocate(base) if allocator is not None else base
-        source = {"id": source_id, "label": label, "type": "scripture"}
-        if project.book.edition:
-            source["edition"] = project.book.edition
-        sources.append(source)
+        sources.append({"id": source_id, "label": label, "type": "scripture"})
     return sources
 
 
@@ -271,7 +257,6 @@ class _PendingNote:
     passage_index: int | None
     topic_index: int
     block: Note
-    edition: str
 
 
 def _passage_identity(reference: str) -> dict[str, str]:
@@ -314,14 +299,173 @@ def osf_document_text(study: dict) -> str:
     return json.dumps(study, indent=2, ensure_ascii=False) + "\n"
 
 
+def osf_document_bytes(study: dict) -> bytes:
+    """UTF-8 bytes of :func:`osf_document_text`. Encode a study only once."""
+
+    return osf_document_text(study).encode("utf-8")
+
+
+def _nfc_tree(value):
+    """Normalize every text string to Unicode NFC before hashing or writing."""
+
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_nfc_tree(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            unicodedata.normalize("NFC", key) if isinstance(key, str) else key: _nfc_tree(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def osf_container_depth(text: str) -> int:
+    """Maximum `{` / `[` nesting in JSON text, ignoring braces inside strings."""
+
+    depth = 0
+    maximum = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+            if depth > maximum:
+                maximum = depth
+        elif char in "}]" and depth:
+            depth -= 1
+    return maximum
+
+
+def enforce_osf_payload(payload: bytes) -> None:
+    """Reject a document whose exact UTF-8 bytes exceed the OSF limits."""
+
+    size = len(payload)
+    if size > EXPLORER_UTF8_LIMIT:
+        raise ProjectError(
+            f"OSF export is {size} UTF-8 bytes, above the limit of {EXPLORER_UTF8_LIMIT}."
+        )
+    depth = osf_container_depth(payload.decode("utf-8"))
+    if depth > OSF_MAX_DEPTH:
+        raise ProjectError(
+            f"OSF export nests {depth} levels, above the limit of {OSF_MAX_DEPTH}."
+        )
+
+
+def _require_translation(explicit: str, default: str, location: str, reference: str) -> str:
+    label = (explicit or default or "").strip()
+    if label:
+        return label
+    raise ProjectError(
+        f"{location}: scripture translation is unknown for {reference}. "
+        "Set scripture.translation in book.yaml or label the verse, for example '(ASV)' or '(KJV)'. "
+        "Refusing to record Public Domain for unknown provenance."
+    )
+
+
+def _finish_osf(study: dict) -> tuple[dict, bytes]:
+    """NFC-normalize, hash, serialize once, limit those bytes, and validate them."""
+
+    try:
+        import scripture_verify
+    except ImportError as exc:  # pragma: no cover - export_project_to_osf checks first
+        raise ProjectError("scripture-verify is required to validate an OSF export.") from exc
+    validate_osf_data = scripture_verify.validate_osf_data
+    normalized = _nfc_tree(study)
+    normalized["content_hash"] = content_hash(normalized)
+    payload = osf_document_bytes(normalized)
+    enforce_osf_payload(payload)
+    parsed = json.loads(payload)
+    problems = [
+        finding
+        for finding in validate_osf_data(parsed, verify_hash=True)
+        if str(getattr(finding, "severity", "") or "") == "error"
+    ]
+    if problems:
+        detail = "; ".join(finding.message for finding in problems)
+        if len(detail) > 500:
+            detail = detail[:500] + "…"
+        raise ProjectError(f"OSF validation failed: {detail}")
+    return parsed, payload
+
+
+def write_osf_file(project: Project, output: Path, **kwargs) -> dict:
+    """Validate OSF bytes, then publish them with a temp file and ``os.replace``.
+
+    A failed export leaves an existing file in place and does not keep a
+    partial document.
+    """
+
+    study, payload = export_project_to_osf_parts(project, **kwargs)
+    from bible_mag.preflight import atomic_publish
+
+    atomic_publish(Path(output), lambda temporary: temporary.write_bytes(payload))
+    return study
+
+
 def export_project_to_osf(
     project: Project,
     *,
     profile: str | None = None,
     skip_check: bool = False,
     explorer_compatible: bool = False,
+    allow_failing_evidence: bool = False,
 ) -> dict:
     """Convert a loaded bible-mag Project into a validated OSF v1 dictionary."""
+
+    return export_project_to_osf_parts(
+        project,
+        profile=profile,
+        skip_check=skip_check,
+        explorer_compatible=explorer_compatible,
+        allow_failing_evidence=allow_failing_evidence,
+    )[0]
+
+
+def export_osf_bytes(
+    project: Project,
+    *,
+    profile: str | None = None,
+    skip_check: bool = False,
+    explorer_compatible: bool = False,
+    allow_failing_evidence: bool = False,
+) -> bytes:
+    """Return the exact UTF-8 bytes :func:`write_osf_file` publishes."""
+
+    return export_project_to_osf_parts(
+        project,
+        profile=profile,
+        skip_check=skip_check,
+        explorer_compatible=explorer_compatible,
+        allow_failing_evidence=allow_failing_evidence,
+    )[1]
+
+
+def export_project_to_osf_parts(
+    project: Project,
+    *,
+    profile: str | None = None,
+    skip_check: bool = False,
+    explorer_compatible: bool = False,
+    allow_failing_evidence: bool = False,
+) -> tuple[dict, bytes]:
+    """Build a study and the single UTF-8 encoding that was validated.
+
+    ``explorer_compatible`` remains accepted. The 5,000,000 byte limit and the
+    32-level nesting limit apply to every export, on the bytes that are written.
+    """
+
+    del explorer_compatible
 
     try:
         import scripture_verify
@@ -340,7 +484,12 @@ def export_project_to_osf(
         )
 
     chosen_profile = profile or project.book.profile or None
-    report = preflight(project, profile=chosen_profile, skip_check=skip_check)
+    report = preflight(
+        project,
+        profile=chosen_profile,
+        skip_check=skip_check,
+        allow_failing_evidence=allow_failing_evidence,
+    )
     book = project.book
     study_id = book.book_id or _slug(book.title)
 
@@ -366,12 +515,18 @@ def export_project_to_osf(
             if isinstance(block, Verse):
                 identity = _passage_identity(block.reference)
                 last_passage = len(pending_passages)
+                location = f"{chapter.path.as_posix()}:{block.line}"
                 pending_passages.append(
                     _PendingPassage(
                         base=identity["slug"],
                         reference=block.reference,
                         identity=identity,
-                        translation=block.translation or book.scripture.translation or "Public Domain",
+                        translation=_require_translation(
+                            block.translation,
+                            book.scripture.translation,
+                            location,
+                            block.reference,
+                        ),
                         text=block.text.strip(),
                         deck=chapter.deck or "",
                         topic_index=topic_index,
@@ -396,13 +551,18 @@ def export_project_to_osf(
                         )
                     )
             elif isinstance(block, Note) and block.kind == "rabbis":
+                if not (block.source or "").strip():
+                    raise ProjectError(
+                        f"{chapter.path.as_posix()}:{block.line}: rabbinic note has no source. "
+                        "Suggestion: set source: to the work you are citing, "
+                        "or remove the block if the note is your own."
+                    )
                 pending_notes.append(
                     _PendingNote(
                         base=f"r-{_slug(block.heading or block.source or 'note')}",
                         passage_index=last_passage,
                         topic_index=topic_index,
                         block=block,
-                        edition=book.edition or "",
                     )
                 )
 
@@ -481,20 +641,20 @@ def export_project_to_osf(
     for item in pending_notes:
         block = item.block
         linked = [] if item.passage_index is None else [passage_ids[item.passage_index]]
-        rabbinic_notes.append(
-            {
-                "id": allocator.allocate(item.base),
-                "heading": block.heading or "Rabbinic Note",
-                "citation": block.source or block.heading or "Rabbinic tradition",
-                "work": block.source or "Rabbinic Study Note",
-                "edition": item.edition,
-                "summary": block.body.strip(),
-                "sefaria_url": "",
-                "links": [],
-                "passage_ids": linked,
-                "topic_ids": [topic_ids[item.topic_index]],
-            }
-        )
+        note = {
+            "id": allocator.allocate(item.base),
+            "heading": block.heading or "Rabbinic Note",
+            "citation": block.source.strip(),
+            "work": block.source.strip(),
+            "summary": block.body.strip(),
+            "links": [],
+            "passage_ids": linked,
+            "topic_ids": [topic_ids[item.topic_index]],
+        }
+        # A book's edition is not the edition of an external rabbinic source.
+        if block.edition.strip():
+            note["edition"] = block.edition.strip()
+        rabbinic_notes.append(note)
 
     dimensions = evidence_dimensions(
         report,
@@ -505,11 +665,32 @@ def export_project_to_osf(
     lexical_warnings = [f for f in lexical_findings if _code_and_severity(f)[1] in {"warning", "warn"}]
     lexical_notes = [f for f in lexical_findings if _code_and_severity(f)[1] == "info"]
 
+    labels: list[str] = []
+    for item in pending_passages:
+        if item.translation not in labels:
+            labels.append(item.translation)
+    if len(labels) == 1:
+        scripture_translation = labels[0]
+        provenance = f"Exported from open-bible-magazine-builder ({book.path.name})."
+    else:
+        scripture_translation = MIXED_SCRIPTURE_TRANSLATION
+        provenance = (
+            f"Exported from open-bible-magazine-builder ({book.path.name}). "
+            "rights.scripture_translation is 'mixed' because the passages do not share "
+            f"one translation ({', '.join(labels)}); each passage records its own translation."
+        )
+    notice = book.scripture.copyright_notice.strip()
+    if not notice:
+        raise ProjectError(
+            f"{book.path.as_posix()}:1: scripture.copyright_notice is missing. "
+            "Suggestion: set scripture.copyright_notice in book.yaml to the notice "
+            "for the translation you quote."
+        )
     rights = {
-        "scripture_translation": book.scripture.translation or "Public Domain",
+        "scripture_translation": scripture_translation,
         "publisher_profile": chosen_profile or "custom",
-        "copyright_notice": book.scripture.copyright_notice.strip() or "No copyright notice specified.",
-        "provenance": f"Exported from open-bible-magazine-builder ({book.path.name}).",
+        "copyright_notice": notice,
+        "provenance": provenance,
     }
     if book.license.strip():
         rights["license"] = book.license.strip()
@@ -551,19 +732,4 @@ def export_project_to_osf(
         study["date"] = book.date
     if book.identifier:
         study["identifier"] = book.identifier
-    study["content_hash"] = content_hash(study)
-    problems = [
-        finding
-        for finding in validate_osf_data(study, verify_hash=True)
-        if str(getattr(finding, "severity", "") or "") == "error"
-    ]
-    if problems:
-        detail = "; ".join(finding.message for finding in problems)
-        raise ProjectError(f"OSF validation failed: {detail}")
-    if explorer_compatible:
-        size = len(osf_document_text(study).encode("utf-8"))
-        if size > EXPLORER_UTF8_LIMIT:
-            raise ProjectError(
-                f"OSF export is {size} UTF-8 bytes, above the covenant-explorer limit of {EXPLORER_UTF8_LIMIT}."
-            )
-    return study
+    return _finish_osf(study)

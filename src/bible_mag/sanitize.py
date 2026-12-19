@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
@@ -14,21 +13,57 @@ except ImportError:  # pragma: no cover - defusedxml is a required dependency
 
 _SVG_DROP = {"script", "foreignobject", "iframe", "object", "handler", "set"}
 
-# Paired elements are removed with their contents. An unclosed script, iframe,
-# or object would otherwise swallow the rest of the chapter when a browser or
-# reader parses the file.
-_UNSAFE_PAIRED = re.compile(
-    r"<\s*(script|iframe|object)\b[^>]*>.*?<\s*/\s*\1\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-_UNSAFE_OPEN_REST = re.compile(
-    r"<\s*(script|iframe|object)\b[^>]*>.*",
-    re.IGNORECASE | re.DOTALL,
-)
-_UNSAFE_TAG = re.compile(
-    r"<\s*/?\s*(?:script|iframe|object|link)\b[^>]*?>",
-    re.IGNORECASE | re.DOTALL,
-)
+# An opening script, iframe, or object is removed with its contents through
+# the matching end tag. An unclosed one drops the rest of the text. The scan
+# is a single forward pass: it does not retry a `.*?` against the tail.
+_UNSAFE_OPEN = frozenset({"script", "iframe", "object"})
+_UNSAFE_TAG = _UNSAFE_OPEN | frozenset({"link"})
+_TAG_SPACE = frozenset(" \t\r\n\f\v")
+
+
+def _tag_at(text: str, lower: str, start: int) -> tuple[str, int, bool] | None:
+    """Return `(name, end_exclusive, closing)` for a tag that has a `>`."""
+
+    size = len(text)
+    index = start + 1
+    while index < size and lower[index] in _TAG_SPACE:
+        index += 1
+    closing = False
+    if index < size and lower[index] == "/":
+        closing = True
+        index += 1
+        while index < size and lower[index] in _TAG_SPACE:
+            index += 1
+    name_at = index
+    while index < size and lower[index].isalnum():
+        index += 1
+    if index == name_at:
+        return None
+    end = text.find(">", index)
+    if end == -1:
+        return None
+    return lower[name_at:index], end + 1, closing
+
+
+def _closing_tag_end(lower: str, name: str, start: int) -> int | None:
+    size = len(lower)
+    index = start
+    needle = "</"
+    while index < size:
+        found = lower.find(needle, index)
+        if found == -1:
+            return None
+        cursor = found + 2
+        while cursor < size and lower[cursor] in _TAG_SPACE:
+            cursor += 1
+        if lower.startswith(name, cursor):
+            after = cursor + len(name)
+            if after >= size or not lower[after].isalnum():
+                end = lower.find(">", after)
+                if end != -1 and lower[after:end].strip() == "":
+                    return end + 1
+        index = found + 2
+    return None
 
 
 def strip_unsafe_html(text: str) -> str:
@@ -36,9 +71,33 @@ def strip_unsafe_html(text: str) -> str:
 
     if not text or "<" not in text:
         return text
-    cleaned = _UNSAFE_PAIRED.sub("", text)
-    cleaned = _UNSAFE_OPEN_REST.sub("", cleaned)
-    return _UNSAFE_TAG.sub("", cleaned)
+    lower = text.lower()
+    out: list[str] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        if text[index] != "<":
+            out.append(text[index])
+            index += 1
+            continue
+        parsed = _tag_at(text, lower, index)
+        if parsed is None or parsed[0] not in _UNSAFE_TAG:
+            if parsed is None:
+                out.append(text[index])
+                index += 1
+            else:
+                out.append(text[index : parsed[1]])
+                index = parsed[1]
+            continue
+        name, end, closing = parsed
+        if name == "link" or closing or name not in _UNSAFE_OPEN:
+            index = end
+            continue
+        close = _closing_tag_end(lower, name, end)
+        if close is None:
+            break
+        index = close
+    return "".join(out)
 
 
 # Tags whose contents are discarded, not unwrapped.

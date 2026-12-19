@@ -7,6 +7,7 @@ import re
 
 from bible_mag import __version__
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
+from bible_mag.errors import ProjectError
 from bible_mag.css import build_css
 from bible_mag.infographics import render_infographic
 from bible_mag.load import Project
@@ -36,7 +37,7 @@ def render_html(project: Project, *, preset: str | None = None) -> str:
     )
     parts = [
         "<!DOCTYPE html>",
-        f'<html lang="{html.escape(book.language or "en")}">',
+        f'<html lang="{html.escape(book.language or "en")}" dir="{_direction(book.language)}">',
         "<head>",
         '<meta charset="utf-8">',
         f"<title>{html.escape(book.title)}</title>",
@@ -52,7 +53,57 @@ def render_html(project: Project, *, preset: str | None = None) -> str:
         body,
         "</body></html>",
     ]
-    return "\n".join(parts)
+    document = "\n".join(parts)
+    missing = _image_missing_alt(document)
+    if missing:
+        raise ProjectError(
+            "An image has no alt attribute. "
+            'Use alt="" for a decorative image, or describe what the image shows. '
+            f"Suggestion: edit the Markdown image so it reads ![description](file) or ![](file)."
+        )
+    return document
+
+
+def _direction(language: str) -> str:
+    code = (language or "en").lower()
+    if code == "he" or code.startswith("he-") or code == "ar" or code.startswith("ar-"):
+        return "rtl"
+    return "ltr"
+
+
+def _image_missing_alt(document: str) -> bool:
+    """True when an ``<img>`` tag does not carry an alt attribute.
+
+    ``alt=""`` is present and means the image is decorative.
+    """
+
+    lower = document.lower()
+    index = 0
+    while True:
+        start = lower.find("<img", index)
+        if start == -1:
+            return False
+        end = lower.find(">", start)
+        if end == -1:
+            return True
+        tag = lower[start:end]
+        if not _has_alt(tag):
+            return True
+        index = end + 1
+
+
+def _has_alt(tag: str) -> bool:
+    index = 0
+    size = len(tag)
+    while index < size:
+        if tag.startswith("alt", index) and (index == 0 or not tag[index - 1].isalnum()):
+            cursor = index + 3
+            while cursor < size and tag[cursor].isspace():
+                cursor += 1
+            if cursor < size and tag[cursor] == "=":
+                return True
+        index += 1
+    return False
 
 
 def _chapters(project: Project) -> tuple[str, str]:
@@ -61,11 +112,10 @@ def _chapters(project: Project) -> tuple[str, str]:
     for index, chapter in enumerate(project.chapters, start=1):
         chapter_id = f"ch-{index}"
         rows.append(
-            "<tr class=\"toc-ch\">"
-            f'<td class="toc-num"><span class="tn">{chapter.number:02d}</span></td>'
-            f'<td class="toc-title"><a href="#{chapter_id}">{html.escape(chapter.title)}</a></td>'
-            f'<td class="toc-page"><a href="#{chapter_id}">&#8203;</a></td>'
-            "</tr>"
+            '<li class="toc-ch">'
+            f'<a href="#{chapter_id}"><span class="tn">{chapter.number:02d}</span>'
+            f'<span class="toc-title">{html.escape(chapter.title)}</span></a>'
+            "</li>"
         )
         chunks: list[str] = []
         heading_index = 0
@@ -77,11 +127,9 @@ def _chapters(project: Project) -> tuple[str, str]:
                     heading_index += 1
                     headings.append((anchor, title))
                     rows.append(
-                        "<tr class=\"toc-sub\">"
-                        '<td class="toc-num"></td>'
-                        f'<td class="toc-title"><a href="#{anchor}">{html.escape(title)}</a></td>'
-                        f'<td class="toc-page"><a href="#{anchor}">&#8203;</a></td>'
-                        "</tr>"
+                        '<li class="toc-sub">'
+                        f'<a href="#{anchor}"><span class="toc-title">{html.escape(title)}</span></a>'
+                        "</li>"
                     )
                 chunks.append(_stamp_headings(render_markdown(block.markdown), [h[0] for h in headings]))
             elif isinstance(block, Verse):
@@ -99,7 +147,7 @@ def _chapters(project: Project) -> tuple[str, str]:
             f'<section class="chapter" id="{chapter_id}">'
             '<header class="opener">'
             f'<span class="opnum">{chapter.number:02d}</span>'
-            f'<span class="optitle">{html.escape(chapter.title)}</span>'
+            f'<h1 class="optitle">{html.escape(chapter.title)}</h1>'
             f"{deck}"
             "</header>"
             f'<div class="chapter-body">{"".join(chunks)}</div>'
@@ -163,7 +211,7 @@ def _contents(project: Project, rows: str) -> str:
         '<p class="eyebrow">Contents</p>'
         "<h2>In this study</h2>"
         f"{subtitle}"
-        f'<table class="toc">{rows}</table>'
+        f'<nav class="toc" aria-label="Contents"><ol>{rows}</ol></nav>'
         '<div class="howto"><h3>How to read this book</h3>'
         f"<p>{html.escape(note)}</p></div>"
         f"{copyright_html}{book_copyright}"
@@ -228,7 +276,7 @@ def _graphic(block: Graphic, project: Project) -> str:
     theme = project.book.theme or NAVY_GOLD
     caption = f'<p class="ig-cap">{html.escape(block.caption)}</p>' if block.caption else ""
     return (
-        '<figure class="infographic">'
+        f'<figure class="infographic" aria-label="{html.escape(block.title)}">'
         f'<p class="ig-eyebrow">{html.escape(block.eyebrow)}</p>'
         f'<p class="ig-title">{html.escape(block.title)}</p>'
         f"{render_infographic(block, theme)}"

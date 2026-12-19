@@ -9,30 +9,14 @@ come from the same parser.
 
 from __future__ import annotations
 
-import re
-
 import markdown
 
 from bible_mag.sanitize import sanitize_fragment, strip_unsafe_html
 
 MARKDOWN_EXTENSIONS = ["extra", "sane_lists", "smarty", "tables"]
 
-# A Hebrew run may include points, presentation forms (U+FB1D–FB4F), the
-# combining grapheme joiner (U+034F), and ZWJ/ZWNJ (U+200D/U+200C) without
-# splitting a pointed word into several spans.
-_HEBREW = re.compile(
-    r"[\u0590-\u05FF\uFB1D-\uFB4F]"
-    r"(?:[\u034F\u0590-\u05FF\u200C\u200D\uFB1D-\uFB4F\s\u05BE\u05C0\u05C3\u05F3\u05F4]*"
-    r"[\u0590-\u05FF\uFB1D-\uFB4F])?"
-)
-# Combining marks (U+0300–U+036F) stay inside the run so NFD Greek, where the
-# accent is a separate code point after the letter, is not split.
-_GREEK = re.compile(
-    r"[\u0370-\u03FF\u1F00-\u1FFF][\u0300-\u036F]*"
-    r"(?:[\u0370-\u03FF\u1F00-\u1FFF][\u0300-\u036F]*"
-    r"|\s+[\u0370-\u03FF\u1F00-\u1FFF][\u0300-\u036F]*)*"
-)
-_TAG = re.compile(r"(<[^>]+>)")
+_HEBREW_OPEN = '<span xml:lang="he" lang="he" dir="rtl">'
+_GREEK_OPEN = '<span xml:lang="grc" lang="grc" dir="ltr">'
 
 
 def render_markdown(text: str, *, xhtml: bool = False) -> str:
@@ -59,7 +43,7 @@ def wrap_scripts(html_text: str) -> str:
 
     if not html_text:
         return ""
-    parts = _TAG.split(html_text)
+    parts = _split_tags(html_text)
     out: list[str] = []
     in_svg = False
     for part in parts:
@@ -72,19 +56,133 @@ def wrap_scripts(html_text: str) -> str:
         elif part.startswith("<") or in_svg:
             out.append(part)
         else:
-            wrapped = _HEBREW.sub(
-                lambda match: (
-                    '<span xml:lang="he" lang="he" dir="rtl">'
-                    f"{match.group(0)}</span>"
-                ),
-                part,
-            )
-            wrapped = _GREEK.sub(
-                lambda match: (
-                    '<span xml:lang="grc" lang="grc" dir="ltr">'
-                    f"{match.group(0)}</span>"
-                ),
-                wrapped,
-            )
-            out.append(wrapped)
+            hebrew = _wrap_runs(part, _hebrew_end, _HEBREW_OPEN)
+            out.append(_wrap_outside_spans(hebrew, _greek_end, _GREEK_OPEN))
+    return "".join(out)
+
+
+def _split_tags(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    index = 0
+    size = len(text)
+    while index < size:
+        if text[index] != "<":
+            index += 1
+            continue
+        end = text.find(">", index + 1)
+        if end == -1:
+            break
+        if index > start:
+            parts.append(text[start:index])
+        parts.append(text[index : end + 1])
+        index = end + 1
+        start = index
+    if start < size:
+        parts.append(text[start:])
+    return parts
+
+
+def _hebrew_base(char: str) -> bool:
+    code = ord(char)
+    return 0x0590 <= code <= 0x05FF or 0xFB1D <= code <= 0xFB4F
+
+
+def _hebrew_filler(char: str) -> bool:
+    code = ord(char)
+    return (
+        _hebrew_base(char)
+        or code == 0x034F
+        or code in {0x200C, 0x200D, 0x05BE, 0x05C0, 0x05C3, 0x05F3, 0x05F4}
+        or char.isspace()
+    )
+
+
+def _hebrew_end(text: str, start: int) -> int | None:
+    if not _hebrew_base(text[start]):
+        return None
+    size = len(text)
+    index = start + 1
+    last = start
+    while index < size and _hebrew_filler(text[index]):
+        if _hebrew_base(text[index]):
+            last = index
+        index += 1
+    return last + 1
+
+
+def _greek_letter(char: str) -> bool:
+    code = ord(char)
+    return 0x0370 <= code <= 0x03FF or 0x1F00 <= code <= 0x1FFF
+
+
+def _combining(char: str) -> bool:
+    return 0x0300 <= ord(char) <= 0x036F
+
+
+def _greek_end(text: str, start: int) -> int | None:
+    if not _greek_letter(text[start]):
+        return None
+    size = len(text)
+    index = start + 1
+    while index < size and _combining(text[index]):
+        index += 1
+    while index < size:
+        if text[index].isspace():
+            cursor = index + 1
+            while cursor < size and text[cursor].isspace():
+                cursor += 1
+            if cursor < size and _greek_letter(text[cursor]):
+                index = cursor + 1
+                while index < size and _combining(text[index]):
+                    index += 1
+                continue
+            break
+        if _greek_letter(text[index]):
+            index += 1
+            while index < size and _combining(text[index]):
+                index += 1
+            continue
+        break
+    return index
+
+
+def _wrap_runs(text: str, end_at, open_tag: str) -> str:
+    if not text:
+        return ""
+    out: list[str] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        end = end_at(text, index)
+        if end is None:
+            out.append(text[index])
+            index += 1
+            continue
+        out.append(open_tag)
+        out.append(text[index:end])
+        out.append("</span>")
+        index = end
+    return "".join(out)
+
+
+def _wrap_outside_spans(text: str, end_at, open_tag: str) -> str:
+    if "<span" not in text:
+        return _wrap_runs(text, end_at, open_tag)
+    out: list[str] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        start = text.find("<span", index)
+        if start == -1:
+            out.append(_wrap_runs(text[index:], end_at, open_tag))
+            break
+        out.append(_wrap_runs(text[index:start], end_at, open_tag))
+        close = text.find("</span>", start)
+        if close == -1:
+            out.append(text[start:])
+            break
+        end = close + len("</span>")
+        out.append(text[start:end])
+        index = end
     return "".join(out)

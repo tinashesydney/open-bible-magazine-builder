@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import os
@@ -16,7 +17,7 @@ from bible_mag.blocks import Chapter, parse_chapter
 from bible_mag.errors import ProjectError
 from bible_mag.presets import PRESETS
 from bible_mag.themes import Theme, resolve_theme
-from bible_mag.yaml_limits import load_capped_yaml
+from bible_mag.yaml_limits import format_yaml_error, load_capped_yaml
 
 _BOOK_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$")
@@ -104,7 +105,7 @@ def load_project(path: Path) -> Project:
     try:
         loaded = load_capped_yaml(text, label=path.name)
     except yaml.YAMLError as exc:
-        raise ProjectError(f"Could not parse {path.name}: {exc}") from exc
+        raise ProjectError(format_yaml_error(path, exc)) from exc
     if not isinstance(loaded, dict):
         raise ProjectError(f"{path.name} must be a YAML mapping.")
 
@@ -397,13 +398,28 @@ def _authors(value) -> list[str]:
 
 
 def _date(value, errors: list[str]) -> str:
-    text = _text(value)
+    text = _temporal_text(value)
     if not text:
         return ""
     if not _DATE.fullmatch(text):
         errors.append("date must be an ISO date (YYYY-MM-DD) or a UTC timestamp.")
         return ""
     return text
+
+
+def _temporal_text(value) -> str:
+    """Keep a YAML date or timestamp as the ISO text OSF export records."""
+
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+            return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if value.hour == value.minute == value.second == value.microsecond == 0:
+            return value.date().isoformat()
+        return value.strftime("%Y-%m-%dT%H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    return _text(value)
 
 
 def _preset(value, errors: list[str]) -> str:

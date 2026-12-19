@@ -31,7 +31,7 @@ def test_assess_delegates_to_scripture_verify_with_profile():
     # Either result is a pass; an SV504 error is not.
     assert not any("SV504" in item for item in report.errors)
     sv504 = [item for item in report.warnings if "SV504" in item]
-    assert all(item.startswith("[SV504]") for item in sv504)
+    assert all("[SV504]" in item for item in sv504)
 
 
 def test_assess_flags_invalid_scripture_reference_via_scripture_verify(tmp_path: Path):
