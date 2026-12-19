@@ -8,7 +8,7 @@ from bible_mag.compliance import Report
 from bible_mag.load import Project, load_project
 from bible_mag.preflight import atomic_publish, preflight
 from bible_mag.render import render_html
-from bible_mag.renderers import Renderer, WeasyPrintRenderer
+from bible_mag.renderers import Renderer, WeasyPrintRenderer, supported_pdf_variants
 
 
 def prepare(
@@ -61,10 +61,17 @@ def build_pdf(
     engine = renderer if renderer is not None else WeasyPrintRenderer()
     base_url = Path(book_path).resolve().parent
     def _render(temporary: Path) -> None:
-        if pdf_variant:
+        if isinstance(engine, WeasyPrintRenderer):
+            chosen = pdf_variant or (
+                "pdf/ua-1" if "pdf/ua-1" in supported_pdf_variants() else None
+            )
+            if chosen:
+                engine.render(document, temporary, base_url=base_url, pdf_variant=chosen)
+                return
+        elif pdf_variant:
             engine.render(document, temporary, base_url=base_url, pdf_variant=pdf_variant)
-        else:
-            engine.render(document, temporary, base_url=base_url)
+            return
+        engine.render(document, temporary, base_url=base_url)
 
     atomic_publish(output, _render)
     if html_path is not None:

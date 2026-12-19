@@ -22,18 +22,30 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (ProjectError, RendererUnavailable) as exc:
+        hint = _next_command(args)
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "errors": [str(exc)], "warnings": []}, indent=2))
+            payload = {"ok": False, "errors": [str(exc)], "warnings": []}
+            if hint:
+                payload["next"] = hint
+            print(json.dumps(payload, indent=2))
         else:
             print(f"bible-mag: {exc}", file=sys.stderr)
+            if hint:
+                print(f"Next: {hint}", file=sys.stderr)
         return 2
     except ComplianceError as exc:
         from bible_mag.compliance import format_report
 
+        hint = _next_command(args)
         if getattr(args, "json", False):
-            print(json.dumps(exc.report.to_json(), indent=2, ensure_ascii=False))
+            payload = exc.report.to_json()
+            if hint:
+                payload["next"] = hint
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(format_report(exc.report), file=sys.stderr)
+            if hint:
+                print(f"Next: {hint}", file=sys.stderr)
         return 1
     except FileExistsError as exc:
         print(f"bible-mag: {exc}", file=sys.stderr)
@@ -78,6 +90,10 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--json", action="store_true", help="print the report as JSON")
     check.set_defaults(func=_cmd_check)
 
+    doctor = commands.add_parser("doctor", help="check the local print and verification toolchain")
+    doctor.add_argument("--json", action="store_true", help="print the report as JSON")
+    doctor.set_defaults(func=_cmd_doctor)
+
     export = commands.add_parser("export", help="export a teaching book to OSF v1 JSON or EPUB 3")
     export.add_argument("book", type=Path, help="path to book.yaml")
     export.add_argument(
@@ -90,7 +106,7 @@ def _parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--explorer-compatible",
         action="store_true",
-        help="refuse an OSF document larger than 5000000 UTF-8 bytes (covenant-explorer limit)",
+        help="accepted for compatibility; every OSF export enforces the 5000000 byte limit",
     )
     export.add_argument(
         "-o",
@@ -169,21 +185,37 @@ def _cmd_import_usfm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from bible_mag.doctor import doctor_report, format_doctor
+
+    report = doctor_report()
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_doctor(report))
+    return 0 if report["ok"] else 1
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     from bible_mag.compliance import assess, format_report
     from bible_mag.load import load_project
 
     project = load_project(args.book)
     report = assess(project, profile=args.profile or project.book.profile or None)
+    hint = _next_command(args) if not report.ok else ""
     if args.json:
-        print(json.dumps(report.to_json(), indent=2, ensure_ascii=False))
+        payload = report.to_json()
+        if hint:
+            payload["next"] = hint
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print(format_report(report))
+        if hint:
+            print(f"Next: {hint}", file=sys.stderr)
     return 0 if report.ok else 1
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    from bible_mag.export_osf import osf_document_text
     from bible_mag.load import load_project
     from bible_mag.preflight import atomic_publish
 
@@ -195,20 +227,31 @@ def _cmd_export(args: argparse.Namespace) -> int:
         export_project_to_epub(project, output, profile=args.profile)
         print(f"Exported EPUB 3 to {output}")
         return 0
-    from bible_mag.export_osf import export_project_to_osf
+    from bible_mag.export_osf import export_osf_bytes
 
-    study = export_project_to_osf(
+    payload = export_osf_bytes(
         project,
         profile=args.profile,
         explorer_compatible=args.explorer_compatible,
     )
-    rendered = osf_document_text(study)
     if args.output is not None:
-        atomic_publish(args.output, lambda path: path.write_text(rendered, encoding="utf-8"))
+        atomic_publish(args.output, lambda path: path.write_bytes(payload))
         print(f"Exported OSF v1 study to {args.output}")
     else:
-        sys.stdout.write(rendered)
+        sys.stdout.buffer.write(payload)
     return 0
+
+
+def _next_command(args: argparse.Namespace) -> str:
+    """Command to run after a failed check or export."""
+
+    book = getattr(args, "book", None)
+    command = getattr(args, "command", "")
+    if book is None or command not in {"check", "export"}:
+        return ""
+    if command == "export":
+        return f"bible-mag check {book}"
+    return f"bible-mag check {book}"
 
 
 def _cmd_build(args: argparse.Namespace) -> int:

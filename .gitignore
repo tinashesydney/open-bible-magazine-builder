@@ -11,4 +11,5 @@ build/
 venv/
 *.pdf
 *.epub
+*.osf.json
 .DS_Store

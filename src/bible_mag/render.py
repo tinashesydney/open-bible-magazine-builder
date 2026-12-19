@@ -7,6 +7,7 @@ import re
 
 from bible_mag import __version__
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
+from bible_mag.errors import ProjectError
 from bible_mag.css import build_css
 from bible_mag.infographics import render_infographic
 from bible_mag.load import Project
@@ -36,7 +37,7 @@ def render_html(project: Project, *, preset: str | None = None) -> str:
     )
     parts = [
         "<!DOCTYPE html>",
-        f'<html lang="{html.escape(book.language or "en")}">',
+        f'<html lang="{html.escape(book.language or "en")}" dir="{_direction(book.language)}">',
         "<head>",
         '<meta charset="utf-8">',
         f"<title>{html.escape(book.title)}</title>",
@@ -52,7 +53,57 @@ def render_html(project: Project, *, preset: str | None = None) -> str:
         body,
         "</body></html>",
     ]
-    return "\n".join(parts)
+    document = "\n".join(parts)
+    missing = _image_missing_alt(document)
+    if missing:
+        raise ProjectError(
+            "An image has no alt attribute. "
+            'Use alt="" for a decorative image, or describe what the image shows. '
+            f"Suggestion: edit the Markdown image so it reads ![description](file) or ![](file)."
+        )
+    return document
+
+
+def _direction(language: str) -> str:
+    code = (language or "en").lower()
+    if code == "he" or code.startswith("he-") or code == "ar" or code.startswith("ar-"):
+        return "rtl"
+    return "ltr"
+
+
+def _image_missing_alt(document: str) -> bool:
+    """True when an ``<img>`` tag does not carry an alt attribute.
+
+    ``alt=""`` is present and means the image is decorative.
+    """
+
+    lower = document.lower()
+    index = 0
+    while True:
+        start = lower.find("<img", index)
+        if start == -1:
+            return False
+        end = lower.find(">", start)
+        if end == -1:
+            return True
+        tag = lower[start:end]
+        if not _has_alt(tag):
+            return True
+        index = end + 1
+
+
+def _has_alt(tag: str) -> bool:
+    index = 0
+    size = len(tag)
+    while index < size:
+        if tag.startswith("alt", index) and (index == 0 or not tag[index - 1].isalnum()):
+            cursor = index + 3
+            while cursor < size and tag[cursor].isspace():
+                cursor += 1
+            if cursor < size and tag[cursor] == "=":
+                return True
+        index += 1
+    return False
 
 
 def _chapters(project: Project) -> tuple[str, str]:
@@ -99,7 +150,7 @@ def _chapters(project: Project) -> tuple[str, str]:
             f'<section class="chapter" id="{chapter_id}">'
             '<header class="opener">'
             f'<span class="opnum">{chapter.number:02d}</span>'
-            f'<span class="optitle">{html.escape(chapter.title)}</span>'
+            f'<h1 class="optitle">{html.escape(chapter.title)}</h1>'
             f"{deck}"
             "</header>"
             f'<div class="chapter-body">{"".join(chunks)}</div>'

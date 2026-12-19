@@ -303,7 +303,7 @@ def test_explorer_compatible_limit(tmp_path: Path, capsys):
     )
     with pytest.raises(ProjectError, match="5000000"):
         export_project_to_osf(load_project(huge), skip_check=True, explorer_compatible=True)
-    assert __version__ == "2.4.0"
+    assert __version__ == "2.5.0"
 
 
 def test_yaml_caps_and_symlink_escape(tmp_path: Path):
@@ -418,8 +418,8 @@ _BREAKOUT = "</style><link rel=attachment href=file:///etc/passwd>"
 def test_running_header_cannot_break_out_of_style(tmp_path: Path):
     escaped = css_string(_BREAKOUT)
     assert "</style>" not in escaped
-    assert "\\3c " in escaped
-    assert "\\3e " in escaped
+    assert "\\00003c" in escaped
+    assert "\\00003e" in escaped
     assert "<" not in escaped and ">" not in escaped
     for fields in (
         {"header": _BREAKOUT},

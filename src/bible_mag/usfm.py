@@ -79,10 +79,13 @@ def usfm_to_markdown(text: str, warnings: list[str] | None = None) -> str:
     def keep_text(rest: str) -> None:
         if not rest:
             return
+        cleaned = _strip_footnotes(rest)
+        if not cleaned:
+            return
         if current_verse is not None:
-            pending.append(rest)
+            pending.append(cleaned)
         else:
-            loose.append(rest)
+            loose.append(cleaned)
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -90,7 +93,7 @@ def usfm_to_markdown(text: str, warnings: list[str] | None = None) -> str:
             continue
         match = _MARKER.match(line)
         if match is None:
-            keep_text(line)
+            keep_text(_strip_footnotes(line))
             continue
         marker = match.group(1).lower()
         rest = match.group(2).strip()
@@ -112,7 +115,7 @@ def usfm_to_markdown(text: str, warnings: list[str] | None = None) -> str:
                 raise ProjectError(f"USFM verse marker has no number: {raw_line!r}")
             current_verse = int(verse_match.group(1))
             if verse_match.group(2):
-                pending.append(verse_match.group(2))
+                pending.append(_strip_footnotes(verse_match.group(2)))
             continue
         if marker == "p":
             poetry = False
@@ -189,6 +192,30 @@ def _reference(book: str, chapter: int, numbers: list[int]) -> str:
     if ordered[-1] - ordered[0] + 1 == len(ordered):
         return f"{book} {chapter}:{ordered[0]}-{ordered[-1]}"
     return f"{book} {chapter}:" + ",".join(str(number) for number in ordered)
+
+
+def _strip_footnotes(text: str) -> str:
+    """Drop USFM `\\f ... \\f*` notes in one forward pass.
+
+    An unclosed `\\f` ends the kept text. The search never restarts over a
+    growing suffix, so a 50 KB note without `\\f*` stays linear.
+    """
+
+    if "\\f" not in text:
+        return text
+    out: list[str] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        if text.startswith("\\f", index) and not text.startswith("\\f*", index):
+            close = text.find("\\f*", index + 2)
+            if close == -1:
+                break
+            index = close + 3
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
 
 
 def _escape_imported(text: str) -> str:

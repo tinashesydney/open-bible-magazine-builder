@@ -99,18 +99,19 @@ def build_css(theme: Theme, header: str, footer: str, *, preset: str | PrintPres
 def css_string(value: str) -> str:
     """Escape a running header or footer for a CSS ``content`` string.
 
-    ``<``, ``>``, ``&``, quotes, backslashes, and control characters are CSS
-    hex escapes (``\\3c ``, ``\\3e ``, ``\\26 ``). A book title, series,
-    header, or footer therefore cannot close the surrounding ``<style>``
-    element or point a PDF attachment at a local file.
+    Special characters and non-ASCII characters use a six-digit hex escape
+    (``\\0000e9``). Six digits end the escape, so a following hex digit such
+    as ``a`` or ``0`` stays a separate character. ``<``, ``>``, ``&``, quotes,
+    and backslashes are escaped the same way, so a title cannot close the
+    surrounding ``<style>`` element.
     """
 
     text = (value or "").replace("@@", "").replace("\r", " ").replace("\n", " ")
     pieces: list[str] = []
     for char in text:
         code = ord(char)
-        if char in '\\"<>&' or code < 0x20 or code == 0x7F:
-            pieces.append(f"\\{code:x} ")
+        if char in '\\"<>&' or code < 0x20 or code == 0x7F or code > 0x7E:
+            pieces.append(f"\\{code:06x}")
         else:
             pieces.append(char)
     return '"' + "".join(pieces) + '"'
@@ -318,6 +319,7 @@ h1.cover-title {
   color: #FFFFFF;
   margin: 0 0 5mm;
   letter-spacing: -0.6px;
+  bookmark-level: 1;
 }
 h1.cover-title.long { font-size: 30pt; }
 h1.cover-title.longer { font-size: 24pt; }
@@ -489,14 +491,17 @@ span.opnum::before {
   margin-right: 2mm;
   color: @@ACCENT_BRIGHT@@;
 }
-span.optitle {
+h1.optitle {
   display: block;
   font-family: "Montserrat", sans-serif;
   font-weight: 700;
   font-size: 18.5pt;
   color: #FFFFFF;
   line-height: 1.15;
-  margin-top: 1.6mm;
+  margin: 1.6mm 0 0;
+  padding: 0;
+  border: none;
+  bookmark-level: 1;
 }
 span.opdeck {
   display: block;
@@ -524,6 +529,7 @@ h2 {
   margin-top: 16pt;
   break-after: avoid;
   page-break-after: avoid;
+  bookmark-level: 2;
 }
 h3 {
   font-family: "Montserrat", sans-serif;

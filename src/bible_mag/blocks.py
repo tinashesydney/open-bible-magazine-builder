@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,15 +10,12 @@ from bible_mag.references import ReferenceError, count_reference
 DIRECTIVES = ("verse", "word-card", "rabbis", "teachers", "takeaways", "infographic")
 INFOGRAPHIC_KINDS = ("chain", "timeline", "comparison")
 
-_OPEN = re.compile(r"^[ ]{0,3}:::([A-Za-z][\w-]*)[ \t]*(.*?)\s*$")
-_CLOSE = re.compile(r"^[ ]{0,3}:::[ \t]*$")
-_H1 = re.compile(r"^#\s+(?!#)(.+?)\s*$")
-_H2 = re.compile(r"^##\s+(?!#)(.+?)\s*#*\s*$")
-_FENCE = re.compile(r"^[ ]{0,3}```")
-_KEY = re.compile(r"^([A-Za-z][\w-]*)\s*:\s*(.*)$")
-_BULLET = re.compile(r"^\s*[-*]\s+(.*\S)\s*$")
-_HEBREW = re.compile(r"[\u0590-\u05FF]")
-_GREEK = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+_HEBREW_START = frozenset(chr(code) for code in range(0x0590, 0x0600)) | frozenset(
+    chr(code) for code in range(0xFB1D, 0xFB50)
+)
+_GREEK_START = frozenset(chr(code) for code in range(0x0370, 0x0400)) | frozenset(
+    chr(code) for code in range(0x1F00, 0x2000)
+)
 
 
 @dataclass
@@ -58,6 +54,7 @@ class Note:
     source: str
     body: str
     line: int
+    edition: str = ""
 
 
 @dataclass
@@ -118,7 +115,7 @@ def parse_chapter(
     """Parse one chapter file. Errors are collected; parsing continues."""
 
     try:
-        meta, body, line_offset = split_frontmatter(text)
+        meta, body, line_offset = split_frontmatter(text, path)
     except (ValueError, OverflowError) as exc:
         chapter = Chapter(path=path, number=number, title=title or path.stem, deck=deck)
         chapter.errors.append(f"{_loc(path, 1)}: {exc}")
@@ -162,7 +159,7 @@ def parse_chapter(
     return chapter
 
 
-def split_frontmatter(text: str) -> tuple[dict, str, int]:
+def split_frontmatter(text: str, path: Path | None = None) -> tuple[dict, str, int]:
     """Return metadata, body, and the file line where the body starts."""
 
     if text.startswith("\ufeff"):
@@ -180,7 +177,15 @@ def split_frontmatter(text: str) -> tuple[dict, str, int]:
             try:
                 loaded = load_capped_yaml(raw, label="chapter frontmatter") if raw.strip() else {}
             except (yaml.YAMLError, OverflowError) as exc:
-                raise ValueError(f"Could not parse chapter frontmatter: {exc}") from exc
+                from bible_mag.yaml_limits import format_yaml_error
+
+                location = path or Path("chapter.md")
+                detail = (
+                    format_yaml_error(location, exc, line_offset=1)
+                    if isinstance(exc, yaml.YAMLError)
+                    else f"{location.as_posix()}:1:1: {exc}"
+                )
+                raise ValueError(f"Could not parse chapter frontmatter: {detail}") from exc
             if loaded is None:
                 loaded = {}
             if not isinstance(loaded, dict):
@@ -196,14 +201,14 @@ def markdown_headings(markdown: str) -> list[str]:
     headings: list[str] = []
     in_code = False
     for line in markdown.splitlines():
-        if _FENCE.match(line):
+        if _is_fence(line):
             in_code = not in_code
             continue
         if in_code:
             continue
-        match = _H2.match(line)
-        if match:
-            headings.append(match.group(1).strip())
+        title = _heading_level(line, 2)
+        if title:
+            headings.append(title)
     return headings
 
 
@@ -221,19 +226,19 @@ def _iter_segments(body: str, line_offset: int):
 
     while index < len(lines):
         line = lines[index]
-        opened = _OPEN.match(line)
-        if opened and not _CLOSE.match(line):
+        opened = _directive_open(line)
+        if opened is not None and not _is_directive_close(line):
             flushed = flush_prose(line_offset + index)
             if flushed:
                 yield flushed
-            kind = opened.group(1).lower()
-            info = opened.group(2).strip()
+            kind, info = opened
+            kind = kind.lower()
             start = line_offset + index
             index += 1
             content: list[str] = []
             closed = False
             while index < len(lines):
-                if _CLOSE.match(lines[index]):
+                if _is_directive_close(lines[index]):
                     closed = True
                     index += 1
                     break
@@ -245,7 +250,7 @@ def _iter_segments(body: str, line_offset: int):
             else:
                 yield (kind, info, raw, start)
             continue
-        if _CLOSE.match(line):
+        if _is_directive_close(line):
             flushed = flush_prose(line_offset + index)
             if flushed:
                 yield flushed
@@ -319,7 +324,7 @@ def _parse_verse(info, body, line, loc, default_translation):
 
 
 def _parse_cards(body, line, loc):
-    chunks = re.split(r"(?m)^[ \t]*---[ \t]*$", body)
+    chunks = _split_card_chunks(body)
     cards: list[WordCard] = []
     errors: list[str] = []
     for chunk in chunks:
@@ -358,13 +363,23 @@ def _parse_cards(body, line, loc):
 
 
 def _parse_note(kind, info, body, line, loc):
-    meta, text = _split_meta(body, {"heading", "source"})
+    meta, text = _split_meta(body, {"heading", "source", "edition"})
     source = meta.get("source") or info
     default = "From the Rabbis" if kind == "rabbis" else "From the Faith Teachers"
     heading = meta.get("heading") or default
     if not text.strip():
         return None, [f"{loc}: {kind} block has no body text."]
-    return Note(kind=kind, heading=heading.strip(), source=source.strip(), body=text.strip(), line=line), []
+    return (
+        Note(
+            kind=kind,
+            heading=heading.strip(),
+            source=source.strip(),
+            body=text.strip(),
+            line=line,
+            edition=meta.get("edition", "").strip(),
+        ),
+        [],
+    )
 
 
 def _parse_takeaways(info, body, line, loc):
@@ -372,9 +387,9 @@ def _parse_takeaways(info, body, line, loc):
     heading = meta.get("heading") or info or "Key Takeaways"
     items = []
     for raw_line in rest.splitlines():
-        match = _BULLET.match(raw_line)
-        if match:
-            items.append(match.group(1).strip())
+        item = _bullet_text(raw_line)
+        if item is not None:
+            items.append(item)
         elif raw_line.strip():
             return None, [f"{loc}: takeaways items must be a Markdown bullet list."]
     if not items:
@@ -396,11 +411,11 @@ def _parse_graphic(info, body, line, loc):
     for raw_line in rest.splitlines():
         if not raw_line.strip():
             continue
-        match = _BULLET.match(raw_line)
-        if not match:
+        item = _bullet_text(raw_line)
+        if item is None:
             errors.append(f"{loc}: infographic items must be bullets like '- Call | Genesis 12'.")
             continue
-        label, _, detail = match.group(1).partition("|")
+        label, _, detail = item.partition("|")
         items.append(GraphicItem(label=label.strip(), detail=detail.strip()))
     minimum = 2
     maximum = 5 if kind == "chain" else 6
@@ -438,10 +453,10 @@ def _split_meta(body: str, allowed: set[str]) -> tuple[dict[str, str], str]:
         if not lines[index].strip():
             index += 1
             break
-        match = _KEY.match(lines[index])
-        if match is None or match.group(1).lower() not in allowed:
+        parsed = _meta_pair(lines[index])
+        if parsed is None or parsed[0].lower() not in allowed:
             break
-        meta[match.group(1).lower()] = match.group(2).strip()
+        meta[parsed[0].lower()] = parsed[1].strip()
         index += 1
     return meta, "\n".join(lines[index:]).strip()
 
@@ -453,9 +468,11 @@ def _split_reference_info(info: str) -> tuple[str, str]:
     if "|" in info:
         reference, translation = info.split("|", 1)
         return reference.strip(), translation.strip()
-    match = re.search(r"\(([^)]+)\)\s*$", info)
-    if match:
-        return info[: match.start()].strip(), match.group(1).strip()
+    close = info.rfind(")")
+    if close == len(info) - 1:
+        open_paren = info.rfind("(")
+        if open_paren != -1 and ")" not in info[open_paren + 1 : close] and info[open_paren + 1 : close].strip():
+            return info[:open_paren].strip(), info[open_paren + 1 : close].strip()
     return info, ""
 
 
@@ -466,25 +483,141 @@ def _strip_first_h1(body: str) -> tuple[str, str]:
         index += 1
     if index >= len(lines):
         return "", body
-    match = _H1.match(lines[index])
-    if not match:
+    title = _heading_level(lines[index], 1)
+    if not title:
         return "", body
-    title = match.group(1).strip()
     rest = lines[:index] + lines[index + 1 :]
     return title, "\n".join(rest).strip("\n")
 
 
 def _detect_language(term: str) -> str:
-    if _HEBREW.search(term):
+    if any(char in _HEBREW_START for char in term):
         return "he"
-    if _GREEK.search(term):
+    if any(char in _GREEK_START for char in term):
         return "el"
     return "en"
 
 
 def _title_from_stem(path: Path) -> str:
-    stem = re.sub(r"^\d+[-_ ]*", "", path.stem)
+    stem = path.stem
+    index = 0
+    while index < len(stem) and stem[index].isdigit():
+        index += 1
+    while index < len(stem) and stem[index] in "-_ ":
+        index += 1
+    stem = stem[index:]
     return stem.replace("-", " ").replace("_", " ").strip().title()
+
+
+def _is_fence(line: str) -> bool:
+    index = 0
+    while index < 3 and index < len(line) and line[index] == " ":
+        index += 1
+    return line.startswith("```", index)
+
+
+def _heading_level(line: str, level: int) -> str | None:
+    """Return the text of an ATX heading, or None.
+
+    Trailing spaces are dropped. A level-two heading also drops a trailing
+    run of `#`. The scan is linear: it does not ask a regex to find the
+    shortest prefix whose remainder is optional space and hashes.
+    """
+
+    marker = "#" * level
+    if not line.startswith(marker):
+        return None
+    if level == 1 and line.startswith("##"):
+        return None
+    rest = line[level:]
+    if not rest or not rest[0].isspace():
+        return None
+    rest = rest.lstrip()
+    if not rest or rest.startswith("#"):
+        return None
+    end = len(rest)
+    while end and rest[end - 1].isspace():
+        end -= 1
+    if level >= 2:
+        while end and rest[end - 1] == "#":
+            end -= 1
+        while end and rest[end - 1].isspace():
+            end -= 1
+    title = rest[:end].strip()
+    return title or None
+
+
+def _directive_open(line: str) -> tuple[str, str] | None:
+    index = 0
+    while index < 3 and index < len(line) and line[index] == " ":
+        index += 1
+    if not line.startswith(":::", index):
+        return None
+    index += 3
+    if index >= len(line) or not line[index].isascii() or not line[index].isalpha():
+        return None
+    start = index
+    index += 1
+    while index < len(line) and (line[index].isalnum() or line[index] in "_-"):
+        index += 1
+    kind = line[start:index]
+    while index < len(line) and line[index] in " \t":
+        index += 1
+    return kind, line[index:].strip()
+
+
+def _is_directive_close(line: str) -> bool:
+    index = 0
+    while index < 3 and index < len(line) and line[index] == " ":
+        index += 1
+    if not line.startswith(":::", index):
+        return False
+    return line[index + 3 :].strip(" \t") == ""
+
+
+def _meta_pair(line: str) -> tuple[str, str] | None:
+    if not line or not line[0].isascii() or not line[0].isalpha():
+        return None
+    index = 1
+    while index < len(line) and (line[index].isalnum() or line[index] in "_-"):
+        index += 1
+    key = line[:index]
+    while index < len(line) and line[index].isspace():
+        index += 1
+    if index >= len(line) or line[index] != ":":
+        return None
+    index += 1
+    while index < len(line) and line[index].isspace():
+        index += 1
+    return key, line[index:]
+
+
+def _bullet_text(line: str) -> str | None:
+    index = 0
+    while index < len(line) and line[index].isspace():
+        index += 1
+    if index >= len(line) or line[index] not in "-*":
+        return None
+    index += 1
+    if index >= len(line) or not line[index].isspace():
+        return None
+    while index < len(line) and line[index].isspace():
+        index += 1
+    text = line[index:].rstrip()
+    return text or None
+
+
+def _split_card_chunks(body: str) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    for line in body.splitlines():
+        if line.strip(" \t") == "---":
+            chunks.append("\n".join(current))
+            current = []
+            continue
+        current.append(line)
+    chunks.append("\n".join(current))
+    return chunks
 
 
 def _as_text(value) -> str:
