@@ -28,14 +28,17 @@ def preflight(
     invent a passing result.
     """
 
-    report = assess(
-        project,
-        profile=profile,
-        allow_failing_evidence=allow_failing_evidence,
-    )
-    if project.structural_errors or (_evidence_blocks(report) and not allow_failing_evidence):
+    report = assess(project, profile=profile)
+    # An unfinished scaffold, a missing chapter, or any other structural error
+    # is not waived by --skip-check or --allow-failing-evidence.
+    if project.structural_errors:
         raise ComplianceError(report)
-    if not report.ok and not skip_check:
+    if _evidence_blocks(report) and not allow_failing_evidence:
+        raise ComplianceError(report)
+    if not report.allows_publication(
+        allow_failing_evidence=allow_failing_evidence,
+        skip_check=skip_check,
+    ):
         raise ComplianceError(report)
     return report
 
@@ -68,6 +71,7 @@ def atomic_publish(path: Path, write) -> None:
 
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    mode = _publication_mode(destination)
     descriptor, name = tempfile.mkstemp(
         prefix=f".{destination.name}.",
         suffix=".partial",
@@ -77,8 +81,24 @@ def atomic_publish(path: Path, write) -> None:
     temporary = Path(name)
     try:
         write(temporary)
-        os.chmod(temporary, 0o644)
+        os.chmod(temporary, mode)
         os.replace(temporary, destination)
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _publication_mode(destination: Path) -> int:
+    """Keep an existing file private, and honour the umask for a new file.
+
+    ``mkstemp`` creates the temporary sibling as mode ``0o600``. Copying the
+    destination's mode, or ``0o666`` masked by the process umask when the
+    destination is new, stops a ``0600`` manuscript from becoming ``0644``.
+    """
+
+    try:
+        return destination.stat().st_mode & 0o777
+    except FileNotFoundError:
+        current = os.umask(0)
+        os.umask(current)
+        return 0o666 & ~current

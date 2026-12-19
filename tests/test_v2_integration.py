@@ -68,7 +68,7 @@ def test_export_osf_v1_validates_against_schema_and_hash(tmp_path: Path, capsys)
     assert study["content_hash"].startswith("sha256:")
     assert len(study["passages"]) == 6
     assert len(study["word_studies"]) >= 1
-    assert len(study["rabbinic_notes"]) >= 1
+    assert study["rabbinic_notes"] == []
 
     findings = validate_osf_data(study, verify_hash=True)
     assert not any(f.severity == "error" for f in findings)

@@ -6,6 +6,8 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from bible_mag.css import build_css
 from bible_mag.export_osf import _canonical_strongs, evidence_dimensions
 from bible_mag.load import load_project
@@ -113,12 +115,20 @@ def test_evidence_dimensions_stay_not_checked_until_that_check_runs():
         lexical_checked=True,
     )
     assert failed["lexical_occurrence"] == "fail"
-    malformed = evidence_dimensions(
-        _Report(),
-        [{"code": "", "severity": "error", "message": "Malformed Strong's number 'G3056x'."}],
-        lexical_checked=True,
-    )
-    assert malformed["lexical_occurrence"] == "fail"
+    from bible_mag.errors import ProjectError
+
+    with pytest.raises(ProjectError, match="Uncoded diagnostic"):
+        evidence_dimensions(
+            _Report(),
+            [{"code": "", "severity": "error", "message": "Malformed Strong's number 'G3056x'."}],
+            lexical_checked=True,
+        )
+    with pytest.raises(ProjectError, match="empty code"):
+        evidence_dimensions(
+            _Report(),
+            [{"code": None, "severity": "error", "message": "missing code"}],
+            lexical_checked=True,
+        )
 
 
 def test_bundled_sample_round_trip_keeps_passages_words_and_both_translations(tmp_path: Path):

@@ -17,9 +17,11 @@ from bible_mag.preflight import preflight
 from bible_mag.references import ReferenceError, iter_ranges
 from bible_mag.repro import source_stamp
 
-# A Strong's identifier is the whole field: letter plus digits. A search would
-# accept `G3056x` as `G3056` and hide the malformed tail.
-_STRONGS_ID = re.compile(r"([HG])0*(\d+)")
+# A Strong's identifier is the whole field: letter plus at most five digits.
+# Internal whitespace is not removed, so `G27 17` is not repaired into `G2717`.
+# Six digits (`G999999`, `G100000`) are not a match the prose recogniser can see.
+_STRONGS_FIELD = re.compile(r"([HG])(0*)([1-9]\d{0,4})\Z")
+_BLANK_URI_KEYS = frozenset({"source_url", "url", "license_url"})
 
 # covenant-explorer rejects an OSF document above this UTF-8 size.
 EXPLORER_UTF8_LIMIT = 5_000_000
@@ -46,16 +48,74 @@ def _book_from_ref(reference: str) -> str:
 
 
 def _canonical_strongs(raw: str) -> str | None:
-    """Return H/G plus the integer, or None when `raw` is not only that identifier."""
+    """Return H/G plus the integer, or None when `raw` is not only that identifier.
 
-    text = re.sub(r"\s+", "", (raw or "").strip().upper())
-    match = _STRONGS_ID.fullmatch(text)
+    Leading zeros are dropped (`H01288` is `H1288`). Internal whitespace, a
+    trailing letter, and a digit run longer than five are rejected. The numeric
+    range and the Greek denylist are checked by ``check_strongs`` on this exact
+    canonical value, so a denied number such as ``G2717`` still round-trips
+    into an export that records a failed lexical dimension.
+    """
+
+    text = (raw or "").strip().upper()
+    if not text or any(char.isspace() for char in text):
+        return None
+    match = _STRONGS_FIELD.fullmatch(text)
     if match is None:
         return None
-    number = int(match.group(2))
+    digits = match.group(2) + match.group(3)
+    if len(digits) > 5:
+        return None
+    number = int(match.group(3))
     if number < 1:
         return None
     return f"{match.group(1)}{number}"
+
+
+def classify_strongs(card: WordCard, path: str, line: int) -> tuple[str | None, list]:
+    """Validate the identifier and the gloss OSF verification will see.
+
+    The probe is ``gloss (H1234)``, which is the string ``osf verify`` builds
+    from ``steps[].gloss`` and ``steps[].strong``. A card that check accepts
+    and verify warns on is a disagreement; this function uses that one probe.
+    """
+
+    from scripture_verify import check_strongs
+    from scripture_verify.diagnostics import emitted_severity
+    from scripture_verify.models import Finding
+
+    raw = (card.strongs or "").strip()
+
+    def malformed(message: str) -> Finding:
+        return Finding(
+            verifier="strongs",
+            severity=emitted_severity("SV305"),
+            code="SV305",
+            message=message,
+            path=path,
+            line=line,
+            column=1,
+            ref=raw,
+        )
+
+    if not raw:
+        return None, [
+            malformed(
+                f"word card {card.term!r} has no Strong's number. "
+                "The identifier is not invented or repaired, and it is not replaced with H1."
+            )
+        ]
+    canonical = _canonical_strongs(raw)
+    if canonical is None:
+        return None, [malformed(f"Malformed Strong's number {raw!r}.")]
+    gloss = (card.meaning or "").strip()
+    probe = f"{gloss} ({canonical})" if gloss else canonical
+    findings = []
+    for finding in check_strongs(probe, path):
+        finding.line = line
+        finding.column = 1
+        findings.append(finding)
+    return canonical, findings
 
 
 def _code_and_severity(finding) -> tuple[str, str]:
@@ -91,13 +151,29 @@ def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> d
     lexical status only when word cards were checked. Quotation text is not
     compared with an edition, and no Sefaria probe is run, so those dimensions
     stay ``not_checked``. A book that misses its own verse, percentage, or
-    copyright gate still records ``permissions_status: fail``. An error with
-    no catalog code still fails the lexical dimension.
+    copyright gate still records ``permissions_status: fail``. An error whose
+    code is empty or outside the diagnostic catalogue is an internal error.
+    It is not scored as a lexical failure.
     """
 
     from scripture_verify import derive_dimensions
+    from scripture_verify.diagnostics import DIAGNOSTICS
 
-    findings = [_as_finding(item) for item in list(report.verifier_findings) + list(lexical_findings)]
+    combined = list(report.verifier_findings) + list(lexical_findings)
+    for item in combined:
+        code, severity = _code_and_severity(item)
+        if severity != "error" or code in DIAGNOSTICS:
+            continue
+        if isinstance(item, dict):
+            message = str(item.get("message") or "")
+        else:
+            message = str(getattr(item, "message", "") or "")
+        label = code or "empty code"
+        raise ProjectError(
+            "Uncoded diagnostic is not a lexical or reference failure "
+            f"({label}): {message}".rstrip()
+        )
+    findings = [_as_finding(item) for item in combined]
     dimensions = derive_dimensions(
         findings,
         scripture=True,
@@ -107,24 +183,27 @@ def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> d
     )
     if not (report.verses_ok and report.words_ok and report.copyright_notice_present):
         dimensions["permissions_status"] = "fail"
-    if lexical_checked and any(
-        severity == "error" and not code
-        for code, severity in (_code_and_severity(item) for item in lexical_findings)
-    ):
-        dimensions["lexical_occurrence"] = "fail"
     return dimensions
 
 
 def _translations_used(project: Project) -> list[str]:
+    from bible_mag.blocks import Prose
+    from bible_mag.compliance import explicit_translation_labels
+
     found: list[str] = []
     default = (project.book.scripture.translation or "").strip()
+    prose: list[str] = []
     for chapter in project.chapters:
         for block in chapter.blocks:
-            if not isinstance(block, Verse):
-                continue
-            label = (block.translation or default).strip()
-            if label and label not in found:
-                found.append(label)
+            if isinstance(block, Verse):
+                label = (block.translation or default).strip()
+                if label and label not in found:
+                    found.append(label)
+            elif isinstance(block, Prose):
+                prose.append(block.markdown)
+    for label in explicit_translation_labels("\n\n".join(prose)):
+        if label not in found:
+            found.append(label)
     if not found and default:
         found.append(default)
     return found
@@ -141,45 +220,6 @@ def _scripture_sources(project: Project, allocator: _IdAllocator | None = None) 
         source_id = allocator.allocate(base) if allocator is not None else base
         sources.append({"id": source_id, "label": label, "type": "scripture"})
     return sources
-
-
-def _lexical_probe(card: WordCard) -> str:
-    """Text that makes scripture-verify actually classify the identifier.
-
-    A bare `H1`–`H6` / `G1`–`G6` is ignored unless a cue word is present, which
-    is how an invented fallback used to disappear. The cue is not placed in
-    parentheses, so it is not read as a gloss.
-    """
-
-    raw = (card.strongs or "").strip()
-    if not raw:
-        return ""
-    cue = "Greek" if raw.upper().startswith("G") or card.language == "el" else "Hebrew"
-    return f"{cue} {raw}"
-
-
-def _require_strongs(card: WordCard, location: str, findings: list) -> str:
-    raw = (card.strongs or "").strip()
-    canonical = _canonical_strongs(raw)
-    if canonical is not None:
-        return canonical
-    malformed = next(
-        (
-            (finding.message if not isinstance(finding, dict) else finding.get("message"))
-            for finding in findings
-            if _code_and_severity(finding)[1] == "error"
-        ),
-        None,
-    )
-    if not raw:
-        detail = f"word card {card.term!r} has no Strong's number"
-    elif malformed:
-        detail = str(malformed)
-    else:
-        detail = f"word card {card.term!r} has malformed Strong's number {raw!r}"
-    raise ProjectError(
-        f"{location}: {detail}. The identifier is not invented or repaired, and it is not replaced with H1."
-    )
 
 
 class _IdAllocator:
@@ -305,6 +345,26 @@ def osf_document_bytes(study: dict) -> bytes:
     return osf_document_text(study).encode("utf-8")
 
 
+def _omit_blank_optional_urls(value):
+    """Drop optional URI keys whose value is empty or only whitespace.
+
+    OSF v1 makes ``source_url`` optional and rejects ``""``. Absence and an
+    empty string are different canonical documents, so the generator omits
+    the key instead of emitting a sentinel.
+    """
+
+    if isinstance(value, list):
+        return [_omit_blank_optional_urls(item) for item in value]
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            if key in _BLANK_URI_KEYS and isinstance(item, str) and not item.strip():
+                continue
+            cleaned[key] = _omit_blank_optional_urls(item)
+        return cleaned
+    return value
+
+
 def _nfc_tree(value):
     """Normalize every text string to Unicode NFC before hashing or writing."""
 
@@ -381,7 +441,7 @@ def _finish_osf(study: dict) -> tuple[dict, bytes]:
     except ImportError as exc:  # pragma: no cover - export_project_to_osf checks first
         raise ProjectError("scripture-verify is required to validate an OSF export.") from exc
     validate_osf_data = scripture_verify.validate_osf_data
-    normalized = _nfc_tree(study)
+    normalized = _nfc_tree(_omit_blank_optional_urls(study))
     normalized["content_hash"] = content_hash(normalized)
     payload = osf_document_bytes(normalized)
     enforce_osf_payload(payload)
@@ -535,10 +595,16 @@ def export_project_to_osf_parts(
             elif isinstance(block, WordCards):
                 for card in block.cards:
                     location = f"{chapter.path.as_posix()}:{block.line}"
-                    probe = _lexical_probe(card)
-                    card_findings = check_strongs(probe, location) if probe else []
+                    canonical, card_findings = classify_strongs(card, chapter.path.as_posix(), block.line)
                     lexical_findings.extend(card_findings)
-                    strong = _require_strongs(card, location, card_findings)
+                    if canonical is None:
+                        detail = (
+                            card_findings[0].message
+                            if card_findings
+                            else f"word card {card.term!r} has a malformed Strong's number"
+                        )
+                        raise ProjectError(f"{location}: {detail}")
+                    strong = canonical
                     word_idx += 1
                     role = "hebrew" if strong.startswith("H") else "new-testament"
                     pending_words.append(
@@ -661,9 +727,14 @@ def export_project_to_osf_parts(
         lexical_findings,
         lexical_checked=word_idx > 0,
     )
-    lexical_errors = [f for f in lexical_findings if _code_and_severity(f)[1] == "error"]
-    lexical_warnings = [f for f in lexical_findings if _code_and_severity(f)[1] in {"warning", "warn"}]
-    lexical_notes = [f for f in lexical_findings if _code_and_severity(f)[1] == "info"]
+    # Lexical findings are already inside the compliance report. Adding them
+    # again counted one Strong's error as both an error and, once overridden,
+    # a warning.
+    lexical_notes = [
+        finding
+        for finding in report.verifier_findings
+        if _code_and_severity(finding)[1] in {"info", "note"}
+    ]
 
     labels: list[str] = []
     for item in pending_passages:
@@ -712,8 +783,8 @@ def export_project_to_osf_parts(
             "verified_at": source_stamp(),
             "dimensions": dimensions,
             "findings_summary": {
-                "errors": len(report.errors) + len(lexical_errors),
-                "warnings": len(report.warnings) + len(lexical_warnings),
+                "errors": len(report.errors),
+                "warnings": len(report.warnings),
                 "notes": len(lexical_notes),
             },
         },

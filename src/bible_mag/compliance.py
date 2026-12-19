@@ -19,6 +19,26 @@ _BLOCK_NAMES = ("verse", "word-card", "rabbis", "teachers", "takeaways", "infogr
 _QUOTA_CODES = {"SV501", "SV502", "SV503"}
 _ERROR = "error"
 _WARNING = "warning"
+# Parenthetical labels a prose quotation may name. Verse blocks carry their
+# own translation field; these are only for a citation written in prose.
+_TRANSLATION_LABELS = frozenset(
+    {
+        "ASV",
+        "CSB",
+        "ESV",
+        "KJV",
+        "LSB",
+        "NASB",
+        "NET",
+        "NIV",
+        "NKJV",
+        "NLT",
+        "NRSV",
+        "RSV",
+        "WEB",
+        "YLT",
+    }
+)
 
 
 def _import_scripture_verify():
@@ -65,6 +85,32 @@ class Report:
     profile: str | None = None
     verifier_findings: list[dict] = field(default_factory=list)
     dimensions: dict[str, str] = field(default_factory=dict)
+    # Reference and lexical errors. Publication may continue when the caller
+    # passes allow_failing_evidence; that does not remove the errors or turn
+    # a failed dimension into a pass.
+    evidence_messages: list[str] = field(default_factory=list)
+
+    def allows_publication(
+        self,
+        *,
+        allow_failing_evidence: bool = False,
+        skip_check: bool = False,
+    ) -> bool:
+        """Whether verse, copyright, and evidence failures block publication.
+
+        Structural errors are not waived here. Evidence failures stay in
+        ``errors`` and in the evidence dimensions. ``allow_failing_evidence``
+        only permits publication. ``skip_check`` permits publication when the
+        verse, percentage, or copyright gate failed.
+        """
+
+        evidence = set(self.evidence_messages)
+        other = [error for error in self.errors if error not in evidence]
+        if other and not skip_check:
+            return False
+        if self.evidence_messages and not allow_failing_evidence:
+            return False
+        return True
 
     def summary_line(self) -> str:
         state = "PASS" if self.ok else "FAIL"
@@ -139,7 +185,51 @@ def _collect_project_parts(project: Project) -> tuple[str, str, dict[str, int], 
 
     prose_doc = "\n\n".join(p for p in prose_parts if p and p.strip())
     verse_doc = "\n\n".join(v for v in verse_parts if v and v.strip())
+    for label in explicit_translation_labels(prose_doc):
+        if label not in translations:
+            translations.append(label)
     return prose_doc, verse_doc, blocks, translations
+
+
+def explicit_translation_labels(text: str) -> list[str]:
+    """Translation labels written next to a scripture citation in prose."""
+
+    if not text or "(" not in text:
+        return []
+    from scripture_verify.scripture import find_scripture_refs
+
+    if not find_scripture_refs(text):
+        return []
+    found: list[str] = []
+    for match in re.finditer(r"\(([A-Za-z][A-Za-z0-9]{1,11})\)", text):
+        label = match.group(1).upper()
+        if label in _TRANSLATION_LABELS and label not in found:
+            found.append(label)
+    return found
+
+
+def _reference_recognized(reference: str) -> bool:
+    """Whether scripture-verify accepts the whole structured citation.
+
+    A compound such as ``Genesis 12:1-3; 15:6`` inherits the book. A bare
+    ``1:1`` or an unknown book does not.
+    """
+
+    from scripture_verify.scripture import find_scripture_refs
+
+    text = (reference or "").strip()
+    if not text:
+        return False
+    refs = find_scripture_refs(text)
+    if not refs or any(not ref.valid for ref in refs):
+        return False
+    covered = bytearray(len(text))
+    for ref in refs:
+        start = max(0, min(len(text), int(ref.start)))
+        end = max(start, min(len(text), int(ref.end)))
+        for index in range(start, end):
+            covered[index] = 1
+    return all(covered[index] or char.isspace() or char in ",;" for index, char in enumerate(text))
 
 
 def _over_word_percent(
@@ -165,8 +255,13 @@ def _over_word_percent(
 
 
 def assess(project: Project, *, profile: str | None = None, allow_failing_evidence: bool = False) -> Report:
-    """Delegate Scripture compliance and citation verification to scripture-verify."""
+    """Delegate Scripture compliance and citation verification to scripture-verify.
 
+    ``allow_failing_evidence`` does not rewrite a finding or a dimension.
+    Callers that publish consult :meth:`Report.allows_publication`.
+    """
+
+    del allow_failing_evidence  # publication permission is separate from the assessment
     check_compliance, get_profile = _import_scripture_verify()
     book = project.book
     prose_doc, verse_doc, blocks, translations = _collect_project_parts(project)
@@ -181,22 +276,15 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
     max_verses = resolved_profile.max_verses if resolved_profile else book.scripture.verse_limit
     max_percent = resolved_profile.max_percent if resolved_profile else book.scripture.word_percent_limit
 
-    # Quoted verses and surrounding prose are parsed once each. The full body is
-    # those two documents joined by a blank line, which adds no words and stops
-    # a quotation from being associated across the join, so the word total is
-    # the sum of the two parsed results.
-    sv_quoted = check_compliance(
-        verse_doc,
+    # One assessment of the whole publication. A blank line keeps a citation
+    # on one side of the join from attaching to a quotation on the other, and
+    # the verse block text is not also left in the prose, so a quotation is
+    # not counted twice for being stored in two strings.
+    body = "\n\n".join(part for part in (verse_doc, prose_doc) if part and part.strip())
+    sv = check_compliance(
+        body,
         str(book.path),
-        max_verses=None if resolved_profile else max_verses,
-        max_percent=100.0,
-        require_copyright=False,
-        profile=resolved_profile,
-    )
-    sv_prose = check_compliance(
-        prose_doc,
-        str(book.path),
-        max_verses=999_999,
+        max_verses=1_000_000_000,
         max_percent=100.0,
         require_copyright=False,
         profile=resolved_profile,
@@ -204,6 +292,7 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
 
     errors = project.structural_errors[:]
     warnings: list[str] = []
+    evidence_messages: list[str] = []
 
     notice = book.scripture.copyright_notice.strip()
     copyright_ok = bool(notice)
@@ -212,15 +301,18 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
             "Scripture copyright notice is missing. Set scripture.copyright_notice in the book file."
         )
 
-    verse_count = sv_quoted.verse_occurrences
-    verses_ok = not sv_quoted.over_verse_limit
+    verse_count = sv.verse_occurrences
+    if resolved_profile is not None:
+        verses_ok = not resolved_profile.is_over_verses(verse_count)
+    else:
+        verses_ok = verse_count <= max_verses
     if not verses_ok:
         errors.append(
             f"Scripture verse count {verse_count} exceeds the limit of {max_verses}."
         )
 
-    total_words = sv_quoted.total_words + sv_prose.total_words
-    scripture_words = sv_quoted.scripture_words
+    total_words = sv.total_words
+    scripture_words = sv.scripture_words
     if total_words == 0:
         percent = None
         words_ok = False
@@ -234,8 +326,13 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
                 f"Scripture is {percent:.2f}% of the book, above the {max_percent:g}% cap."
             )
 
+    from scripture_verify.diagnostics import LEXICAL_ERROR_CODES, REFERENCE_ERROR_CODES, emitted_severity
+    from scripture_verify.models import Finding
+
     lexical_findings = _strongs_findings(project)
-    all_sv_findings = [*sv_quoted.findings, *sv_prose.findings, *lexical_findings]
+    reference_findings = _unrecognized_reference_findings(project, Finding, emitted_severity)
+    all_sv_findings = [*sv.findings, *lexical_findings, *reference_findings]
+    evidence_codes = set(LEXICAL_ERROR_CODES) | set(REFERENCE_ERROR_CODES)
     seen_msgs: set[tuple[str, str, str]] = set()
     for finding in all_sv_findings:
         code = str(getattr(finding, "code", "") or "")
@@ -254,11 +351,10 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
         if key in seen_msgs:
             continue
         seen_msgs.add(key)
-        lexical = getattr(finding, "verifier", "") == "strongs"
-        if severity == _ERROR and lexical and allow_failing_evidence:
-            warnings.append(located)
-        elif severity == _ERROR:
+        if severity == _ERROR:
             errors.append(located)
+            if code in evidence_codes:
+                evidence_messages.append(located)
         elif severity == _WARNING:
             warnings.append(located)
 
@@ -309,30 +405,46 @@ def assess(project: Project, *, profile: str | None = None, allow_failing_eviden
         profile=resolved_profile.id if resolved_profile else None,
         verifier_findings=[f.to_dict() for f in all_sv_findings],
         dimensions=dimensions,
+        evidence_messages=evidence_messages,
     )
 
 
 def _strongs_findings(project: Project) -> list:
-    """Strong's findings for each word card, tagged with that card's path:line."""
+    """Strong's findings for the exact identifier and gloss that OSF will export."""
 
-    try:
-        from scripture_verify import check_strongs
-    except ImportError:
-        return []
+    from bible_mag.export_osf import classify_strongs
+
     found = []
     for chapter in project.chapters:
         for block in chapter.blocks:
             if not isinstance(block, WordCards):
                 continue
             for card in block.cards:
-                raw = (card.strongs or "").strip()
-                if not raw:
-                    continue
-                cue = "Greek" if raw.upper().startswith("G") or card.language == "el" else "Hebrew"
-                for finding in check_strongs(f"{cue} {raw}", chapter.path.as_posix()):
-                    finding.line = block.line
-                    finding.column = 1
-                    found.append(finding)
+                _canonical, findings = classify_strongs(card, chapter.path.as_posix(), block.line)
+                found.extend(findings)
+    return found
+
+
+def _unrecognized_reference_findings(project: Project, finding_type, severity_of) -> list:
+    """One SV101 for each verse block scripture-verify cannot recognise."""
+
+    found = []
+    for chapter in project.chapters:
+        for block in chapter.blocks:
+            if not isinstance(block, Verse) or _reference_recognized(block.reference):
+                continue
+            found.append(
+                finding_type(
+                    verifier="scripture",
+                    severity=severity_of("SV101"),
+                    code="SV101",
+                    message=f"Could not parse scripture reference {block.reference!r}.",
+                    path=chapter.path.as_posix(),
+                    line=block.line,
+                    column=1,
+                    ref=block.reference,
+                )
+            )
     return found
 
 

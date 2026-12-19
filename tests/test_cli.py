@@ -17,7 +17,9 @@ def test_check_json_on_the_sample(capsys):
     assert main(["check", str(SAMPLE), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["scripture"]["verse_count"] == 14
+    # Prose citations count as well as verse blocks. Chapter mentions such as
+    # "Genesis 12" are the whole chapter, which is how scripture-verify counts them.
+    assert payload["scripture"]["verse_count"] == 367
 
 
 def test_check_fails_on_a_broken_directive(tmp_path, capsys):

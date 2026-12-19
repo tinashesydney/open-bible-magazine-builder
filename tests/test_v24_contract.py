@@ -303,7 +303,7 @@ def test_explorer_compatible_limit(tmp_path: Path, capsys):
     )
     with pytest.raises(ProjectError, match="5000000"):
         export_project_to_osf(load_project(huge), skip_check=True, explorer_compatible=True)
-    assert __version__ == "2.5.0"
+    assert __version__ == "3.0.0"
 
 
 def test_yaml_caps_and_symlink_escape(tmp_path: Path):

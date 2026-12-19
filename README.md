@@ -14,11 +14,24 @@
 | **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler, EPUB 3 exporter, and OSF v1 exporter |
 | **[covenant-explorer](https://github.com/tinashesydney/covenant-explorer)** | Interactive web workspace for any OSF v1 study |
 
+## What's New in v3.0
+
+- **Quotations in prose count.** `bible-mag check` measures scripture cited in verse blocks and in the surrounding prose in one assessment. A verse quoted only in a paragraph is no longer invisible to the verse limit or the word-percentage cap. The same quotation is not counted twice because it was stored in two strings.
+- **Structured references must parse.** A verse block whose reference scripture-verify cannot recognise (`Genessis 1:1`, a bare `1:1`) is a located error. A compound citation such as `Genesis 12:1-3; 15:6` still inherits the book. Passing reference evidence is not recorded for a block the verifier would drop.
+- **Scaffolds do not pretend to be finished.** `bible-mag init --translation NASB` or `WEB` leaves the verse blocks empty and does not claim a permission or a public-domain quotation that was never supplied. `check`, PDF, EPUB, and OSF all refuse that scaffold, including with `--skip-check` and `--allow-failing-evidence`. KJV and ASV still ship their public-domain sample text.
+- **Strong's identifiers are not repaired.** `G27 17` is not saved as `G2717`, and `G999999` is not treated as a number the checker failed to see. The gloss exported to OSF is the gloss `osf verify` checks (`meaning (G3056)`).
+- **Study notes stay study notes.** The default scaffold and the sample book keep original commentary in teaching blocks. They do not invent a rabbinic citation so that export will pass.
+- **Private files stay private.** Replacing an output file keeps its existing mode. A new file follows the process umask instead of being forced to `0644`.
+- **Evidence overrides do not rewrite the result.** `--allow-failing-evidence` may publish a failed lexical or reference dimension. It does not turn that dimension into a pass, and it does not count the same finding as both an error and a warning. An empty diagnostic code is an internal error, not a lexical failure.
+- **Optional URLs are omitted when blank.** An OSF export does not write `"source_url": ""`. Under OSF v1 the property is optional, and an empty string is not a URI.
+- **scripture-verify 2.5 through 3.x.** The dependency is `scripture-verify>=2.5.0,<4.0.0`. CI still installs current `main`, commit `0f5b9324629606a9fec6e2a20cd8514b2bc57f96` (v2.5.0), until v3.0.0 of that package is published.
+- **Tagged PDF, not a PDF/UA certificate.** WeasyPrint may write the `pdf/ua-1` variant (headings, bookmarks, language, and a document title). This repository does not claim ISO 14289-1 conformance unless a veraPDF run is part of CI.
+
 ## What's New in v2.5
 
 - **Accurate provenance.** A passage keeps the translation it names. When a study quotes more than one translation, `rights.scripture_translation` is `mixed` and each passage records its own label. Unknown provenance fails with `file:line` instead of being recorded as Public Domain. A rabbinic note does not inherit `book.edition`.
 - **One OSF encoding.** Text is normalized to Unicode NFC before `content_hash`. The export is encoded once, checked against the 5,000,000 byte and 32-level limits, validated, and written with `os.replace`.
-- **PDF/UA.** Chapter titles are headings, pages have bookmarks, `/Lang` follows `book.yaml`, and WeasyPrint writes `pdf/ua-1` when that variant is available. Images need an `alt` attribute (`alt=""` for decorative).
+- **Tagged PDF.** Chapter titles are headings, pages have bookmarks, `/Lang` follows `book.yaml`, and WeasyPrint writes `pdf/ua-1` when that variant is available. That variant is tagged structure, not an ISO 14289-1 certificate. Images need an `alt` attribute (`alt=""` for decorative).
 - **`bible-mag doctor`.** Reports WeasyPrint, Hebrew and Greek font coverage, and the scripture-verify version. Manifest errors include `file:line:col` and a suggestion, and a failed `check` or `export` prints the next command.
 - **Pinned actions.** Third-party GitHub Actions are pinned to commit SHAs, including the workflow `bible-mag init --ci github` writes. Dependabot checks them weekly.
 - **scripture-verify 2.5.0.** Evidence dimensions come from that release's `derive_dimensions`. CI installs commit `0f5b9324629606a9fec6e2a20cd8514b2bc57f96`.
@@ -56,7 +69,9 @@
 ## Quickstart
 
 ```bash
-pip install open-bible-magazine
+# scripture-verify is not on PyPI yet. Install the commit CI tests, then this package.
+pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@0f5b9324629606a9fec6e2a20cd8514b2bc57f96"
+pip install "open-bible-magazine @ git+https://github.com/tinashesydney/open-bible-magazine-builder.git"
 
 # Scaffold a new teaching book
 bible-mag init my-study --theme navy-gold

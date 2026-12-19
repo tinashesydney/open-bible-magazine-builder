@@ -79,7 +79,7 @@ def _decode_css_string(value: str) -> str:
 
 
 def test_version_is_2_5():
-    assert __version__ == "2.5.0"
+    assert __version__ == "3.0.0"
 
 
 def test_unknown_translation_names_the_line_and_is_not_public_domain(tmp_path: Path):
@@ -118,8 +118,7 @@ def test_sample_rights_follow_the_passages_and_omit_rabbinic_editions():
     labels = {item["translation"] for item in study["passages"]}
     assert labels == {"ASV", "KJV"}
     assert study["rights"]["scripture_translation"] == "mixed"
-    assert study["rabbinic_notes"]
-    assert all("edition" not in note for note in study["rabbinic_notes"])
+    assert study["rabbinic_notes"] == []
     assert all("edition" not in source for source in study["sources"])
 
 

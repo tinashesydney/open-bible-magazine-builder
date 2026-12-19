@@ -10,15 +10,15 @@ def test_sample_book_passes():
     report = assess(load_project(SAMPLE))
     assert report.errors == []
     assert report.ok
-    assert report.verse_count == 14
+    assert report.verse_count == 367
     assert report.verse_limit == 1000
     assert report.scripture_percent < 50
     assert report.copyright_notice_present
     assert report.blocks["verse"] == 6
     assert report.blocks["word-card"] == 4
     assert report.blocks["infographic"] == 4
-    assert report.blocks["rabbis"] == 1
-    assert report.blocks["teachers"] == 2
+    assert report.blocks["rabbis"] == 0
+    assert report.blocks["teachers"] == 3
     assert report.blocks["takeaways"] == 4
     assert "PASS" in format_report(report)
     assert "FAIL" not in format_report(report)

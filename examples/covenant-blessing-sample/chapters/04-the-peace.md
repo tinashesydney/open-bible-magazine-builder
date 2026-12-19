@@ -21,7 +21,7 @@ Said over a crowd, the singular "thee" is startling. The blessing can land on a 
 term: שָׁלוֹם
 transliteration: shalom
 strongs: H7965
-meaning: peace, wholeness, welfare
+meaning: peace
 ---
 term: εὐλογέω
 transliteration: eulogeō
