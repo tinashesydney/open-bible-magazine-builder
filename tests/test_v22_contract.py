@@ -61,7 +61,10 @@ def test_missing_strongs_is_not_replaced_with_h1(tmp_path: Path, capsys):
 def test_denied_g2717_and_malformed_g3056x_preserve_failure(tmp_path: Path, capsys):
     denied = write_book(tmp_path / "denied", {"01.md": _chapter("G2717")})
     denied_out = tmp_path / "denied" / "study.osf.json"
-    assert main(["export", str(denied), "--format", "osf", "-o", str(denied_out)]) == 0
+    assert main(["export", str(denied), "--format", "osf", "-o", str(denied_out)]) == 1
+    assert main(
+        ["export", str(denied), "--format", "osf", "--allow-failing-evidence", "-o", str(denied_out)]
+    ) == 0
     study = json.loads(denied_out.read_text(encoding="utf-8"))
     assert study["evidence"]["dimensions"]["lexical_occurrence"] == "fail"
     assert study["word_studies"][0]["steps"][0]["strong"] == "G2717"

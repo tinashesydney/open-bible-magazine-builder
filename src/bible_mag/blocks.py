@@ -242,6 +242,9 @@ def _iter_segments(body: str, line_offset: int):
                     closed = True
                     index += 1
                     break
+                nested = _directive_open(lines[index])
+                if nested is not None:
+                    yield ("nested", nested[0], "", line_offset + index)
                 content.append(lines[index])
                 index += 1
             raw = "\n".join(content)
@@ -274,6 +277,11 @@ def _parse_directive(
     default_translation: str,
 ) -> tuple[Block | None, list[str]]:
     loc = _loc(path, line)
+    if kind == "nested":
+        return None, [
+            f"{loc}: ':::{info}' is nested inside an unclosed directive. "
+            "Close the outer block with ':::' before opening another."
+        ]
     if kind == "unclosed":
         return None, [f"{loc}: directive '{info}' is missing its closing ':::'."]
     if kind == "stray-close":

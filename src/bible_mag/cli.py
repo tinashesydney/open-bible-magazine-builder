@@ -88,6 +88,11 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("book", type=Path, help="path to book.yaml")
     check.add_argument("--profile", default=None, help="optional scripture-verify publisher profile (e.g. crossway-esv-2025)")
     check.add_argument("--json", action="store_true", help="print the report as JSON")
+    check.add_argument(
+        "--allow-failing-evidence",
+        action="store_true",
+        help="exit 0 when an evidence dimension fails and no other check fails",
+    )
     check.set_defaults(func=_cmd_check)
 
     doctor = commands.add_parser("doctor", help="check the local print and verification toolchain")
@@ -103,6 +108,11 @@ def _parser() -> argparse.ArgumentParser:
         help="export format: osf (default) or epub",
     )
     export.add_argument("--profile", default=None, help="optional publisher profile for OSF evidence")
+    export.add_argument(
+        "--allow-failing-evidence",
+        action="store_true",
+        help="write the file even when an evidence dimension is fail",
+    )
     export.add_argument(
         "--explorer-compatible",
         action="store_true",
@@ -146,6 +156,11 @@ def _parser() -> argparse.ArgumentParser:
         help="optional WeasyPrint PDF variant, such as pdf/x-1a, pdf/x-3, or pdf/x-4",
     )
     build.add_argument("--profile", default=None, help="optional scripture-verify publisher profile")
+    build.add_argument(
+        "--allow-failing-evidence",
+        action="store_true",
+        help="build even when an evidence dimension is fail",
+    )
     build.set_defaults(func=_cmd_build)
     return parser
 
@@ -201,7 +216,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
     from bible_mag.load import load_project
 
     project = load_project(args.book)
-    report = assess(project, profile=args.profile or project.book.profile or None)
+    report = assess(
+        project,
+        profile=args.profile or project.book.profile or None,
+        allow_failing_evidence=args.allow_failing_evidence,
+    )
     hint = _next_command(args) if not report.ok else ""
     if args.json:
         payload = report.to_json()
@@ -224,7 +243,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
         from bible_mag.export_epub import export_project_to_epub
 
         output = args.output if args.output is not None else args.book.with_suffix(".epub")
-        export_project_to_epub(project, output, profile=args.profile)
+        export_project_to_epub(
+            project,
+            output,
+            profile=args.profile,
+            allow_failing_evidence=args.allow_failing_evidence,
+        )
         print(f"Exported EPUB 3 to {output}")
         return 0
     from bible_mag.export_osf import export_osf_bytes
@@ -233,6 +257,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         project,
         profile=args.profile,
         explorer_compatible=args.explorer_compatible,
+        allow_failing_evidence=args.allow_failing_evidence,
     )
     if args.output is not None:
         atomic_publish(args.output, lambda path: path.write_bytes(payload))
@@ -267,6 +292,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         preset=args.preset,
         pdf_variant=args.pdf_variant,
         profile=args.profile,
+        allow_failing_evidence=args.allow_failing_evidence,
     )
     if args.json:
         payload = report.to_json()

@@ -64,6 +64,7 @@ class Report:
     engine: str = "scripture-verify"
     profile: str | None = None
     verifier_findings: list[dict] = field(default_factory=list)
+    dimensions: dict[str, str] = field(default_factory=dict)
 
     def summary_line(self) -> str:
         state = "PASS" if self.ok else "FAIL"
@@ -95,6 +96,7 @@ class Report:
             "warnings": self.warnings,
             "errors": self.errors,
             "verifier_findings": self.verifier_findings,
+            "dimensions": self.dimensions,
         }
 
 
@@ -162,7 +164,7 @@ def _over_word_percent(
     return measured > threshold
 
 
-def assess(project: Project, *, profile: str | None = None) -> Report:
+def assess(project: Project, *, profile: str | None = None, allow_failing_evidence: bool = False) -> Report:
     """Delegate Scripture compliance and citation verification to scripture-verify."""
 
     check_compliance, get_profile = _import_scripture_verify()
@@ -232,8 +234,12 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
                 f"Scripture is {percent:.2f}% of the book, above the {max_percent:g}% cap."
             )
 
-    all_sv_findings = [*sv_quoted.findings, *sv_prose.findings]
-    seen_msgs: set[tuple[str, str]] = set()
+    lexical_findings = _strongs_findings(project)
+    all_sv_findings = [*sv_quoted.findings, *sv_prose.findings, *lexical_findings]
+    from bible_mag.export_osf import _dimension_codes
+
+    _, lexical_codes, _, _ = _dimension_codes()
+    seen_msgs: set[tuple[str, str, str]] = set()
     for finding in all_sv_findings:
         code = str(getattr(finding, "code", "") or "")
         severity = str(getattr(finding, "severity", "") or "")
@@ -246,15 +252,18 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
             severity = _WARNING
             if not message:
                 message = "Selected publisher profile restricts AI/LLM usage and requires express licensing."
-        key = (code, message)
+        located = _located_finding(finding, code, message)
+        key = (code, message, located)
         if key in seen_msgs:
             continue
         seen_msgs.add(key)
-        line = f"[{code}] {message}" if code else message
-        if severity == _ERROR:
-            errors.append(line)
+        lexical = getattr(finding, "verifier", "") == "strongs" or code in lexical_codes
+        if severity == _ERROR and lexical and allow_failing_evidence:
+            warnings.append(located)
+        elif severity == _ERROR:
+            errors.append(located)
         elif severity == _WARNING:
-            warnings.append(line)
+            warnings.append(located)
 
     if notice and book.scripture.translation:
         if book.scripture.translation.lower() not in notice.lower():
@@ -265,6 +274,20 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
     for translation in translations:
         if notice and translation.lower() not in notice.lower():
             warnings.append(f"A verse is marked {translation}, which the copyright notice does not mention.")
+
+    from bible_mag.export_osf import evidence_dimensions
+    from types import SimpleNamespace
+
+    dimensions = evidence_dimensions(
+        SimpleNamespace(
+            verses_ok=verses_ok,
+            words_ok=words_ok,
+            copyright_notice_present=copyright_ok,
+            verifier_findings=[finding.to_dict() for finding in all_sv_findings],
+        ),
+        lexical_findings,
+        lexical_checked=any(isinstance(block, WordCards) for chapter in project.chapters for block in chapter.blocks),
+    )
 
     return Report(
         ok=not errors,
@@ -288,7 +311,45 @@ def assess(project: Project, *, profile: str | None = None) -> Report:
         engine="scripture-verify",
         profile=resolved_profile.id if resolved_profile else None,
         verifier_findings=[f.to_dict() for f in all_sv_findings],
+        dimensions=dimensions,
     )
+
+
+def _strongs_findings(project: Project) -> list:
+    """Strong's findings for each word card, tagged with that card's path:line."""
+
+    try:
+        from scripture_verify import check_strongs
+    except ImportError:
+        return []
+    found = []
+    for chapter in project.chapters:
+        for block in chapter.blocks:
+            if not isinstance(block, WordCards):
+                continue
+            for card in block.cards:
+                raw = (card.strongs or "").strip()
+                if not raw:
+                    continue
+                cue = "Greek" if raw.upper().startswith("G") or card.language == "el" else "Hebrew"
+                for finding in check_strongs(f"{cue} {raw}", chapter.path.as_posix()):
+                    finding.line = block.line
+                    finding.column = 1
+                    found.append(finding)
+    return found
+
+
+def _located_finding(finding, code: str, message: str) -> str:
+    path = str(getattr(finding, "path", "") or "")
+    line = getattr(finding, "line", None)
+    if path and line:
+        prefix = f"{path}:{line}: "
+    elif path:
+        prefix = f"{path}: "
+    else:
+        prefix = ""
+    body = f"[{code}] {message}" if code else message
+    return prefix + body
 
 
 def format_report(report: Report) -> str:

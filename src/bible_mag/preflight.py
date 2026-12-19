@@ -11,19 +11,51 @@ from bible_mag.errors import ComplianceError
 from bible_mag.load import Project
 
 
-def preflight(project: Project, *, profile: str | None = None, skip_check: bool = False) -> Report:
+def preflight(
+    project: Project,
+    *,
+    profile: str | None = None,
+    skip_check: bool = False,
+    allow_failing_evidence: bool = False,
+) -> Report:
     """Assess `project` and refuse an incomplete publication.
 
     Missing chapters, unclosed directives, and other structural errors always
     stop the publication. Quota and copyright failures stop it unless
-    `skip_check` is set. The returned report is the scripture-verify assessment
-    the caller can record; this function does not invent a passing result.
+    `skip_check` is set. A failed evidence dimension stops it unless
+    `allow_failing_evidence` is set. The returned report is the
+    scripture-verify assessment the caller can record; this function does not
+    invent a passing result.
     """
 
-    report = assess(project, profile=profile)
-    if project.structural_errors or (not report.ok and not skip_check):
+    report = assess(
+        project,
+        profile=profile,
+        allow_failing_evidence=allow_failing_evidence,
+    )
+    if project.structural_errors or (_evidence_blocks(report) and not allow_failing_evidence):
+        raise ComplianceError(report)
+    if not report.ok and not skip_check:
         raise ComplianceError(report)
     return report
+
+
+def _evidence_blocks(report: Report) -> bool:
+    """True when a verifier dimension failed for a reason other than the quota gate.
+
+    Verse-count and percentage failures already set ``permissions_status`` to
+    ``fail``. ``skip_check`` may still publish those. A failed lexical or
+    reference dimension may not, because that is the evidence the OSF file
+    would otherwise record while the command exits 0.
+    """
+
+    failed = [name for name, value in report.dimensions.items() if value == "fail"]
+    if not failed:
+        return False
+    quota_only = failed == ["permissions_status"] and not (
+        report.verses_ok and report.words_ok and report.copyright_notice_present
+    )
+    return not quota_only
 
 
 def atomic_publish(path: Path, write) -> None:

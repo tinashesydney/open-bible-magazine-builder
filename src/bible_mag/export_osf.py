@@ -21,14 +21,13 @@ from bible_mag.repro import source_stamp
 # accept `G3056x` as `G3056` and hide the malformed tail.
 _STRONGS_ID = re.compile(r"([HG])0*(\d+)")
 
-# scripture-verify emits SV304 for the Greek denylist (including G2717).
-# Malformed numbers such as G3056x come back as errors without a code.
-# SV305 is accepted when a verifier build assigns it to that malformed case.
-_LEXICAL_ERROR_CODES = {"SV301", "SV302", "SV304", "SV305", ""}
-_REFERENCE_ERROR_CODES = {"SV101", "SV102", "SV401"}
-_REFERENCE_WARN_CODES = {"SV103"}
-_PERMISSION_ERROR_CODES = {"SV501", "SV502", "SV503", "SV505"}
-_PERMISSION_WARN_CODES = {"SV504"}
+# Used only when scripture-verify's catalog cannot be imported. The live
+# export asks scripture_verify.diagnostics for the same sets, and it does not
+# treat SV103 as a reference warning.
+_LEXICAL_ERROR_CODES = frozenset({"SV301", "SV302", "SV304", "SV305"})
+_REFERENCE_ERROR_CODES = frozenset({"SV101", "SV102", "SV401"})
+_PERMISSION_ERROR_CODES = frozenset({"SV501", "SV502", "SV503", "SV505"})
+_PERMISSION_WARN_CODES = frozenset({"SV504"})
 
 # covenant-explorer rejects an OSF document above this UTF-8 size.
 EXPLORER_UTF8_LIMIT = 5_000_000
@@ -73,17 +72,49 @@ def _code_and_severity(finding) -> tuple[str, str]:
     return str(getattr(finding, "code", "") or ""), str(getattr(finding, "severity", "") or "")
 
 
+def _dimension_codes() -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """Return scripture-verify's own dimension code sets.
+
+    ``REFERENCE_ERROR_CODES`` does not include SV103. A chapter-only citation
+    stays a warning and does not move ``reference_exists`` to ``warn``.
+    """
+
+    try:
+        from scripture_verify.diagnostics import (
+            LEXICAL_ERROR_CODES,
+            PERMISSION_ERROR_CODES,
+            PERMISSION_WARNING_CODES,
+            REFERENCE_ERROR_CODES,
+        )
+    except ImportError:
+        return (
+            _REFERENCE_ERROR_CODES,
+            _LEXICAL_ERROR_CODES,
+            _PERMISSION_ERROR_CODES,
+            _PERMISSION_WARN_CODES,
+        )
+    return (
+        frozenset(REFERENCE_ERROR_CODES),
+        frozenset(LEXICAL_ERROR_CODES),
+        frozenset(PERMISSION_ERROR_CODES),
+        frozenset(PERMISSION_WARNING_CODES),
+    )
+
+
 def _status_from_findings(
     findings,
     *,
     checked: bool,
-    error_codes: set[str],
-    warn_codes: set[str] | None = None,
+    error_codes: frozenset[str] | set[str],
+    warn_codes: frozenset[str] | set[str] | None = None,
+    fail_blank_code: bool = False,
 ) -> str:
     """Fold one evidence dimension from checker output.
 
     Unperformed checks stay `not_checked`. `pass` is returned only when the
-    check ran and produced none of the listed failures.
+    check ran and produced none of the listed failures. A blank code fails
+    only the lexical dimension, where a malformed Strong's number can come
+    back without a catalog code.
     """
 
     if not checked:
@@ -92,7 +123,7 @@ def _status_from_findings(
     saw_warn = False
     for finding in findings:
         code, severity = _code_and_severity(finding)
-        if severity == "error" and code in error_codes:
+        if severity == "error" and (code in error_codes or (fail_blank_code and not code)):
             return "fail"
         if severity in {"warning", "warn"} and code in warnings:
             saw_warn = True
@@ -108,13 +139,14 @@ def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> d
     probe is run, so those dimensions stay `not_checked`.
     """
 
+    reference_codes, lexical_codes, permission_errors, permission_warnings = _dimension_codes()
     reference_findings = report.verifier_findings
     if report.verses_ok and report.words_ok and report.copyright_notice_present:
         permissions = _status_from_findings(
             reference_findings,
             checked=True,
-            error_codes=_PERMISSION_ERROR_CODES,
-            warn_codes=_PERMISSION_WARN_CODES,
+            error_codes=permission_errors,
+            warn_codes=permission_warnings,
         )
     else:
         permissions = "fail"
@@ -122,14 +154,14 @@ def evidence_dimensions(report, lexical_findings, *, lexical_checked: bool) -> d
         "reference_exists": _status_from_findings(
             reference_findings,
             checked=True,
-            error_codes=_REFERENCE_ERROR_CODES,
-            warn_codes=_REFERENCE_WARN_CODES,
+            error_codes=reference_codes,
         ),
         "quotation_match": "not_checked",
         "lexical_occurrence": _status_from_findings(
             lexical_findings,
             checked=lexical_checked,
-            error_codes=_LEXICAL_ERROR_CODES,
+            error_codes=lexical_codes,
+            fail_blank_code=True,
         ),
         "permissions_status": permissions,
         "source_availability": "not_checked",
@@ -438,6 +470,7 @@ def export_project_to_osf(
     profile: str | None = None,
     skip_check: bool = False,
     explorer_compatible: bool = False,
+    allow_failing_evidence: bool = False,
 ) -> dict:
     """Convert a loaded bible-mag Project into a validated OSF v1 dictionary."""
 
@@ -446,6 +479,7 @@ def export_project_to_osf(
         profile=profile,
         skip_check=skip_check,
         explorer_compatible=explorer_compatible,
+        allow_failing_evidence=allow_failing_evidence,
     )[0]
 
 
@@ -455,6 +489,7 @@ def export_osf_bytes(
     profile: str | None = None,
     skip_check: bool = False,
     explorer_compatible: bool = False,
+    allow_failing_evidence: bool = False,
 ) -> bytes:
     """Return the exact UTF-8 bytes :func:`write_osf_file` publishes."""
 
@@ -463,6 +498,7 @@ def export_osf_bytes(
         profile=profile,
         skip_check=skip_check,
         explorer_compatible=explorer_compatible,
+        allow_failing_evidence=allow_failing_evidence,
     )[1]
 
 
@@ -472,6 +508,7 @@ def export_project_to_osf_parts(
     profile: str | None = None,
     skip_check: bool = False,
     explorer_compatible: bool = False,
+    allow_failing_evidence: bool = False,
 ) -> tuple[dict, bytes]:
     """Build a study and the single UTF-8 encoding that was validated.
 
@@ -498,7 +535,12 @@ def export_project_to_osf_parts(
         )
 
     chosen_profile = profile or project.book.profile or None
-    report = preflight(project, profile=chosen_profile, skip_check=skip_check)
+    report = preflight(
+        project,
+        profile=chosen_profile,
+        skip_check=skip_check,
+        allow_failing_evidence=allow_failing_evidence,
+    )
     book = project.book
     study_id = book.book_id or _slug(book.title)
 
@@ -560,6 +602,12 @@ def export_project_to_osf_parts(
                         )
                     )
             elif isinstance(block, Note) and block.kind == "rabbis":
+                if not (block.source or "").strip():
+                    raise ProjectError(
+                        f"{chapter.path.as_posix()}:{block.line}: rabbinic note has no source. "
+                        "Suggestion: set source: to the work you are citing, "
+                        "or remove the block if the note is your own."
+                    )
                 pending_notes.append(
                     _PendingNote(
                         base=f"r-{_slug(block.heading or block.source or 'note')}",
@@ -647,8 +695,8 @@ def export_project_to_osf_parts(
         note = {
             "id": allocator.allocate(item.base),
             "heading": block.heading or "Rabbinic Note",
-            "citation": block.source or block.heading or "Rabbinic tradition",
-            "work": block.source or "Rabbinic Study Note",
+            "citation": block.source.strip(),
+            "work": block.source.strip(),
             "summary": block.body.strip(),
             "sefaria_url": "",
             "links": [],
@@ -683,10 +731,17 @@ def export_project_to_osf_parts(
             "rights.scripture_translation is 'mixed' because the passages do not share "
             f"one translation ({', '.join(labels)}); each passage records its own translation."
         )
+    notice = book.scripture.copyright_notice.strip()
+    if not notice:
+        raise ProjectError(
+            f"{book.path.as_posix()}:1: scripture.copyright_notice is missing. "
+            "Suggestion: set scripture.copyright_notice in book.yaml to the notice "
+            "for the translation you quote."
+        )
     rights = {
         "scripture_translation": scripture_translation,
         "publisher_profile": chosen_profile or "custom",
-        "copyright_notice": book.scripture.copyright_notice.strip() or "No copyright notice specified.",
+        "copyright_notice": notice,
         "provenance": provenance,
     }
     if book.license.strip():

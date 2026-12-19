@@ -380,53 +380,47 @@ p.contents-sub {
   color: @@MUTED@@;
   margin: 0 0 7mm;
 }
-table.toc {
-  border: none;
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0 2.2mm;
+nav.toc ol {
+  list-style: none;
   margin: 0 0 6mm;
+  padding: 0;
 }
-table.toc td {
-  border: none;
+nav.toc li { margin: 0 0 2.2mm; }
+nav.toc a {
+  display: flex;
+  align-items: center;
+  gap: 3mm;
   padding: 2.4mm 3mm;
   font-family: "Montserrat", sans-serif;
   font-weight: 500;
   font-size: 9.5pt;
   color: @@INK@@;
   background: @@PAPER@@;
-  vertical-align: middle;
+  text-decoration: none;
+  border-radius: 2mm;
 }
-table.toc td.toc-num {
-  width: 14mm;
-  text-align: center;
-  background: @@INK@@;
-  border-radius: 2mm 0 0 2mm;
-}
-table.toc td.toc-title { border-radius: 0; }
-table.toc td.toc-page {
-  width: 14mm;
-  text-align: right;
-  border-radius: 0 2mm 2mm 0;
+nav.toc a::after {
+  margin-left: auto;
   font-weight: 700;
+  content: target-counter(attr(href), page);
 }
-table.toc a { color: inherit; text-decoration: none; }
-table.toc td.toc-page a::after { content: target-counter(attr(href), page); }
 span.tn {
   font-family: "Montserrat", sans-serif;
   font-weight: 800;
   color: @@ACCENT@@;
   font-size: 11pt;
+  background: @@INK@@;
+  border-radius: 2mm;
+  padding: 1mm 2mm;
 }
-table.toc tr.toc-sub td { background: transparent; padding-top: 0.4mm; padding-bottom: 0.4mm; }
-table.toc tr.toc-sub td.toc-num { background: transparent; }
-table.toc tr.toc-sub td.toc-title {
+nav.toc li.toc-sub a {
+  background: transparent;
   font-size: 8.5pt;
   font-weight: 500;
   color: @@MUTED@@;
-  padding-left: 6mm;
+  padding-left: 8mm;
 }
-table.toc tr.toc-sub td.toc-page { color: @@ACCENT@@; font-size: 8.5pt; }
+nav.toc li.toc-sub a::after { color: @@ACCENT@@; font-size: 8.5pt; }
 
 div.howto {
   background: @@INK@@;

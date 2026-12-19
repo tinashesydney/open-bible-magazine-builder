@@ -21,6 +21,7 @@ from bible_mag.cli import main
 from bible_mag.css import css_string
 from bible_mag.doctor import doctor_report
 from bible_mag.errors import ProjectError
+from bible_mag.export_epub import heading_titles
 from bible_mag.export_osf import (
     EXPLORER_UTF8_LIMIT,
     MIXED_SCRIPTURE_TRANSLATION,
@@ -31,7 +32,7 @@ from bible_mag.export_osf import (
     osf_container_depth,
     osf_document_bytes,
 )
-from bible_mag.jcs import content_hash
+from bible_mag.jcs import _encode, content_hash
 from bible_mag.load import load_project
 from bible_mag.markdown_render import wrap_scripts
 from bible_mag.render import render_html
@@ -192,9 +193,10 @@ def test_actions_are_pinned_to_commits():
     scaffold = _GITHUB_WORKFLOW
     for text in (workflow, scaffold):
         assert _unpinned_uses(text) == []
-    assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0" in workflow
-    assert "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0" in workflow
-    assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2" in workflow
+    assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1" in workflow
+    assert "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0" in workflow
+    assert "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2" in workflow
+    assert "node20" not in workflow
     dependabot = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     parsed = yaml.safe_load(dependabot)
     ecosystems = [item["package-ecosystem"] for item in parsed["updates"]]
@@ -389,6 +391,84 @@ def test_linear_parsers_stay_near_linear_and_unclosed_footnotes_finish():
     started = time.perf_counter()
     usfm_to_markdown(footnote)
     assert time.perf_counter() - started < 0.5
+
+
+def test_failing_lexical_evidence_blocks_every_command(tmp_path: Path):
+    chapter = (
+        PROSE
+        + "\n:::verse John 1:1 (KJV)\nIn the beginning was the Word.\n:::\n\n"
+        + ":::word-card\nterm: logos\ntransliteration: logos\nstrongs: G99999\nmeaning: not a real number\n:::\n"
+    )
+    book = write_book(tmp_path, {"01.md": chapter})
+    assert main(["check", str(book)]) == 1
+    assert main(["export", str(book), "--format", "epub", "-o", str(tmp_path / "b.epub")]) == 1
+    assert main(["export", str(book), "--format", "osf", "-o", str(tmp_path / "b.osf.json")]) == 1
+    assert main(["build", str(book), "-o", str(tmp_path / "b.pdf")]) == 1
+    assert main(["check", str(book), "--allow-failing-evidence"]) == 0
+    assert main(["export", str(book), "--format", "osf", "--allow-failing-evidence", "-o", str(tmp_path / "ok.osf.json")]) == 0
+    study = json.loads((tmp_path / "ok.osf.json").read_text(encoding="utf-8"))
+    assert study["evidence"]["dimensions"]["lexical_occurrence"] == "fail"
+    report = __import__("bible_mag.compliance", fromlist=["assess"]).assess(load_project(book))
+    assert any(": [" in error and "G99999" in error for error in report.errors)
+
+
+def test_sv103_does_not_warn_the_reference_dimension():
+    from bible_mag.export_osf import evidence_dimensions
+
+    class _Report:
+        verses_ok = True
+        words_ok = True
+        copyright_notice_present = True
+        verifier_findings = [{"code": "SV103", "severity": "warning", "message": "chapter only"}]
+
+    dims = evidence_dimensions(_Report(), [], lexical_checked=False)
+    assert dims["reference_exists"] == "pass"
+
+
+def test_nested_directive_is_rejected(tmp_path: Path):
+    chapter = ":::verse John 1:1 (KJV)\nIn the beginning\n:::word-card\nterm: logos\nstrongs: G3056\nmeaning: word\n:::\n"
+    book = write_book(tmp_path, {"01.md": PROSE + "\n" + chapter})
+    project = load_project(book)
+    assert any("nested" in error for error in project.structural_errors)
+    assert main(["check", str(book)]) == 1
+
+
+def test_missing_rights_are_not_invented(tmp_path: Path):
+    verse = PROSE + "\n:::verse John 1:1 (KJV)\nIn the beginning was the Word.\n:::\n"
+    book = write_book(
+        tmp_path,
+        {"01.md": verse},
+        scripture={"translation": "KJV", "verse_limit": 1000, "word_percent_limit": 50, "copyright_notice": ""},
+    )
+    with pytest.raises(ProjectError, match="copyright_notice"):
+        export_project_to_osf(load_project(book), skip_check=True, allow_failing_evidence=True)
+    note = verse + ":::rabbis\nA note with no source.\n:::\n"
+    sourced = write_book(tmp_path / "note", {"01.md": note})
+    with pytest.raises(ProjectError, match="no source"):
+        export_project_to_osf(load_project(sourced), skip_check=True, allow_failing_evidence=True)
+
+
+def test_heading_scan_budget_and_local_jcs_matches():
+    from scripture_verify.jcs import canonical_dumps
+
+    line = "## a" + (" " * 4000) + "b"
+    started = time.perf_counter()
+    from bible_mag.blocks import _heading_level
+
+    assert _heading_level(line, 2)
+    assert heading_titles(line) == [_heading_level(line, 2)]
+    assert time.perf_counter() - started < 0.05
+    payload = {"n": 1e-7, "title": "בָּ"}
+    assert _encode(payload) == canonical_dumps(payload)
+
+
+def test_contents_is_a_navigation_list_and_figures_are_labelled(tmp_path: Path):
+    chapter = PROSE + "\n## Peace\n\nA section.\n\n:::infographic chain\ntitle: How a page teaches\n- Read | The text\n- Pause | One word\n:::\n"
+    book = write_book(tmp_path, {"01.md": chapter})
+    html = render_html(load_project(book))
+    assert "<table" not in html.split("<section class=\"contents\">", 1)[1].split("</section>", 1)[0]
+    assert '<nav class="toc"' in html
+    assert 'aria-label="How a page teaches"' in html
 
 
 def test_doctor_reports_the_toolchain():

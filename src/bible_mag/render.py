@@ -112,11 +112,10 @@ def _chapters(project: Project) -> tuple[str, str]:
     for index, chapter in enumerate(project.chapters, start=1):
         chapter_id = f"ch-{index}"
         rows.append(
-            "<tr class=\"toc-ch\">"
-            f'<td class="toc-num"><span class="tn">{chapter.number:02d}</span></td>'
-            f'<td class="toc-title"><a href="#{chapter_id}">{html.escape(chapter.title)}</a></td>'
-            f'<td class="toc-page"><a href="#{chapter_id}">&#8203;</a></td>'
-            "</tr>"
+            '<li class="toc-ch">'
+            f'<a href="#{chapter_id}"><span class="tn">{chapter.number:02d}</span>'
+            f'<span class="toc-title">{html.escape(chapter.title)}</span></a>'
+            "</li>"
         )
         chunks: list[str] = []
         heading_index = 0
@@ -128,11 +127,9 @@ def _chapters(project: Project) -> tuple[str, str]:
                     heading_index += 1
                     headings.append((anchor, title))
                     rows.append(
-                        "<tr class=\"toc-sub\">"
-                        '<td class="toc-num"></td>'
-                        f'<td class="toc-title"><a href="#{anchor}">{html.escape(title)}</a></td>'
-                        f'<td class="toc-page"><a href="#{anchor}">&#8203;</a></td>'
-                        "</tr>"
+                        '<li class="toc-sub">'
+                        f'<a href="#{anchor}"><span class="toc-title">{html.escape(title)}</span></a>'
+                        "</li>"
                     )
                 chunks.append(_stamp_headings(render_markdown(block.markdown), [h[0] for h in headings]))
             elif isinstance(block, Verse):
@@ -214,7 +211,7 @@ def _contents(project: Project, rows: str) -> str:
         '<p class="eyebrow">Contents</p>'
         "<h2>In this study</h2>"
         f"{subtitle}"
-        f'<table class="toc">{rows}</table>'
+        f'<nav class="toc" aria-label="Contents"><ol>{rows}</ol></nav>'
         '<div class="howto"><h3>How to read this book</h3>'
         f"<p>{html.escape(note)}</p></div>"
         f"{copyright_html}{book_copyright}"
@@ -279,7 +276,7 @@ def _graphic(block: Graphic, project: Project) -> str:
     theme = project.book.theme or NAVY_GOLD
     caption = f'<p class="ig-cap">{html.escape(block.caption)}</p>' if block.caption else ""
     return (
-        '<figure class="infographic">'
+        f'<figure class="infographic" aria-label="{html.escape(block.title)}">'
         f'<p class="ig-eyebrow">{html.escape(block.eyebrow)}</p>'
         f'<p class="ig-title">{html.escape(block.title)}</p>'
         f"{render_infographic(block, theme)}"

@@ -34,7 +34,27 @@ _OPF_NS = "http://www.idpf.org/2007/opf"
 _DC_NS = "http://purl.org/dc/elements/1.1/"
 _CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
 
-_HEADING = re.compile(r"^(#{1,6})\s+(?!#)(.+?)\s*#*\s*$")
+def _atx_title(line: str) -> str | None:
+    """Heading text, or None. Closing hashes are stripped without backtracking."""
+
+    hashes = 0
+    while hashes < len(line) and hashes < 6 and line[hashes] == "#":
+        hashes += 1
+    if hashes == 0:
+        return None
+    rest = line[hashes:]
+    if not rest or not rest[0].isspace():
+        return None
+    rest = rest.strip()
+    if not rest or rest.startswith("#"):
+        return None
+    end = len(rest)
+    while end and rest[end - 1] == "#":
+        end -= 1
+    while end and rest[end - 1].isspace():
+        end -= 1
+    title = rest[:end].strip()
+    return title or None
 _IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -172,9 +192,9 @@ def heading_titles(markdown: str) -> list[str]:
             continue
         if in_code:
             continue
-        match = _HEADING.match(line)
-        if match:
-            titles.append(match.group(2).strip())
+        title = _atx_title(line)
+        if title:
+            titles.append(title)
     return titles
 
 
@@ -249,11 +269,17 @@ def export_project_to_epub(
     *,
     profile: str | None = None,
     skip_check: bool = False,
+    allow_failing_evidence: bool = False,
 ) -> Path:
     """Write an EPUB 3 archive for `project`. Returns the output path."""
 
     chosen_profile = profile or project.book.profile or None
-    preflight(project, profile=chosen_profile, skip_check=skip_check)
+    preflight(
+        project,
+        profile=chosen_profile,
+        skip_check=skip_check,
+        allow_failing_evidence=allow_failing_evidence,
+    )
     if not project.chapters:
         raise ProjectError("Cannot export EPUB 3: the book has no chapters.")
 
@@ -544,8 +570,8 @@ def _nav_document(project: Project, chapters: list[tuple[str, str]], images: _Im
         + "</nav>\n"
         + '<nav epub:type="landmarks" hidden="hidden">\n'
         + "  <ol>\n"
-        + '    <li><a epub:type="cover" role="doc-cover" href="cover.xhtml">Cover</a></li>\n'
-        + '    <li><a epub:type="toc" role="doc-toc" href="#toc">Table of Contents</a></li>\n'
+        + '    <li><a epub:type="cover" href="cover.xhtml">Cover</a></li>\n'
+        + '    <li><a epub:type="toc" href="#toc">Table of Contents</a></li>\n'
         + f'    <li><a epub:type="bodymatter" href={quoteattr(first)}>Body Matter</a></li>\n'
         + "  </ol>\n"
         + "</nav>\n"
@@ -562,7 +588,7 @@ def _cover_document(project: Project, images: _ImageBin) -> str:
             image = f'<img src={quoteattr(href)} alt={quoteattr(book.title or "Cover")}/>'
             break
     credit = book.byline or ", ".join(book.authors)
-    bits = ['<section class="cover" epub:type="cover" role="doc-cover">']
+    bits = ['<section class="cover" epub:type="cover">']
     if image:
         bits.append(image)
     if book.series:
