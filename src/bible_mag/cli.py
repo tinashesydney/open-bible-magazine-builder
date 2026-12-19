@@ -15,9 +15,11 @@ from bible_mag.export_epub import export_project_to_epub
 from bible_mag.export_osf import export_project_to_osf
 from bible_mag.load import load_project
 from bible_mag.preflight import atomic_publish
+from bible_mag.presets import PRESETS
 from bible_mag.renderers import RendererUnavailable, get_renderer
 from bible_mag.scaffold import init_project
 from bible_mag.themes import THEMES
+from bible_mag.usfm import import_usfm_file
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,8 +57,26 @@ def _parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init", help="scaffold a new teaching book")
     init.add_argument("directory", type=Path, help="folder to create")
     init.add_argument("--theme", default="navy-gold", choices=sorted(THEMES), help="built-in theme")
+    init.add_argument("--title", default=None, help="book title")
+    init.add_argument("--author", default=None, help="author written into authors and the byline")
+    init.add_argument("--translation", default=None, help="scripture translation label, such as KJV")
+    init.add_argument("--profile", default=None, help="scripture-verify publisher profile to record")
+    init.add_argument("--preset", default=None, choices=sorted(PRESETS), help="print preset")
+    init.add_argument(
+        "--ci",
+        choices=("github",),
+        default=None,
+        help="write a starter continuous-integration workflow",
+    )
     init.add_argument("--force", action="store_true", help="overwrite scaffold files in a non-empty folder")
     init.set_defaults(func=_cmd_init)
+
+    importer = commands.add_parser("import", help="import a Scripture source into book Markdown")
+    import_commands = importer.add_subparsers(dest="source", required=True)
+    usfm = import_commands.add_parser("usfm", help="convert a USFM file (\\id, \\c, \\v, \\p, \\q) into book Markdown")
+    usfm.add_argument("file", type=Path, help="USFM file to read")
+    usfm.add_argument("-o", "--output", type=Path, default=None, help="Markdown file to write (stdout when omitted)")
+    usfm.set_defaults(func=_cmd_import_usfm)
 
     check = commands.add_parser("check", help="run Scripture compliance checks via scripture-verify")
     check.add_argument("book", type=Path, help="path to book.yaml")
@@ -98,12 +118,35 @@ def _parser() -> argparse.ArgumentParser:
         default="weasyprint",
         help="print backend (default: weasyprint; typst is optional)",
     )
+    build.add_argument(
+        "--preset",
+        choices=sorted(PRESETS),
+        default=None,
+        help="page preset: a4, a5, letter, kdp-6x9, or ingram-6x9",
+    )
+    build.add_argument(
+        "--pdf-variant",
+        dest="pdf_variant",
+        default=None,
+        help="optional WeasyPrint PDF variant, such as pdf/x-1a, pdf/x-3, or pdf/x-4",
+    )
+    build.add_argument("--profile", default=None, help="optional scripture-verify publisher profile")
     build.set_defaults(func=_cmd_build)
     return parser
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    book = init_project(args.directory, theme=args.theme, force=args.force)
+    book = init_project(
+        args.directory,
+        theme=args.theme,
+        force=args.force,
+        title=args.title,
+        author=args.author,
+        translation=args.translation,
+        profile=args.profile,
+        preset=args.preset,
+        ci=args.ci,
+    )
     print(f"Created {book}")
     print(f"  bible-mag check {book}")
     print(f"  bible-mag export {book} --format osf -o {args.directory / 'study.osf.json'}")
@@ -112,8 +155,19 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_import_usfm(args: argparse.Namespace) -> int:
+    markdown = import_usfm_file(args.file)
+    if args.output is not None:
+        atomic_publish(args.output, lambda path: path.write_text(markdown, encoding="utf-8"))
+        print(f"Wrote {args.output}")
+    else:
+        sys.stdout.write(markdown)
+    return 0
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
-    report = assess(load_project(args.book), profile=args.profile)
+    project = load_project(args.book)
+    report = assess(project, profile=args.profile or project.book.profile or None)
     if args.json:
         print(json.dumps(report.to_json(), indent=2, ensure_ascii=False))
     else:
@@ -145,6 +199,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
         skip_check=args.skip_check,
         html_path=args.html,
         renderer=get_renderer(args.renderer),
+        preset=args.preset,
+        pdf_variant=args.pdf_variant,
+        profile=args.profile,
     )
     if args.json:
         payload = report.to_json()

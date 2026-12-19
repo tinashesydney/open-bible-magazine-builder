@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import re
 
 from bible_mag.blocks import Note, Verse, WordCard, WordCards
 from bible_mag.errors import ProjectError
+from bible_mag.jcs import content_hash
 from bible_mag.load import Project
+from bible_mag.osis import osis_book
 from bible_mag.preflight import preflight
+from bible_mag.references import ReferenceError, iter_ranges
+from bible_mag.repro import source_stamp
 
 # A Strong's identifier is the whole field: letter plus digits. A search would
 # accept `G3056x` as `G3056` and hide the malformed tail.
@@ -192,6 +195,51 @@ def _require_strongs(card: WordCard, location: str, findings: list) -> str:
     )
 
 
+def _allocate_id(used: dict[str, int], base: str) -> str:
+    """Return `base`, then `base-2`, `base-3`, for repeated identities."""
+
+    key = base or "item"
+    seen = used.get(key, 0) + 1
+    used[key] = seen
+    if seen == 1:
+        return key
+    return f"{key}-{seen}"
+
+
+def _passage_identity(reference: str) -> dict[str, str]:
+    """Stable passage slug plus OSIS reference and book id, when the citation parses."""
+
+    try:
+        ranges = iter_ranges(reference)
+    except ReferenceError:
+        return {"slug": f"ref-{_slug(reference)}", "osis": "", "book_id": "", "book": ""}
+    slug_parts: list[str] = []
+    osis_parts: list[str] = []
+    book_name = ""
+    book_id = ""
+    for book, chapter, start, end in ranges:
+        if book and not book_name:
+            book_name = book
+        osis = osis_book(book) if book else None
+        if osis and not book_id:
+            book_id = osis
+        token = osis.lower() if osis else _slug(book or "ref")
+        if start == end:
+            slug_parts.append(f"{token}-{chapter}-{start}")
+            if osis:
+                osis_parts.append(f"{osis}.{chapter}.{start}")
+        else:
+            slug_parts.append(f"{token}-{chapter}-{start}-{end}")
+            if osis:
+                osis_parts.append(f"{osis}.{chapter}.{start}-{osis}.{chapter}.{end}")
+    return {
+        "slug": "-".join(slug_parts) or f"ref-{_slug(reference)}",
+        "osis": " ".join(osis_parts),
+        "book_id": book_id,
+        "book": book_name,
+    }
+
+
 def export_project_to_osf(
     project: Project,
     *,
@@ -201,32 +249,38 @@ def export_project_to_osf(
     """Convert a loaded bible-mag Project into a validated OSF v1 dictionary."""
 
     try:
-        from scripture_verify.models import ERROR as SV_ERROR
-        from scripture_verify.osf import compute_content_hash, validate_osf_data
-        from scripture_verify.strongs import check_strongs
-        from scripture_verify.version import __version__ as sv_version
+        import scripture_verify
     except ImportError as exc:
         raise ProjectError(
             "scripture-verify>=2.0.0 is required for bible-mag export --format osf. "
             "Install it with: pip install scripture-verify"
         ) from exc
+    check_strongs = getattr(scripture_verify, "check_strongs", None)
+    validate_osf_data = getattr(scripture_verify, "validate_osf_data", None)
+    sv_version = getattr(scripture_verify, "__version__", "")
+    if check_strongs is None or validate_osf_data is None:
+        raise ProjectError(
+            "scripture-verify>=2.0.0 is required for bible-mag export --format osf. "
+            "Install it with: pip install scripture-verify"
+        )
 
-    report = preflight(project, profile=profile, skip_check=skip_check)
+    chosen_profile = profile or project.book.profile or None
+    report = preflight(project, profile=chosen_profile, skip_check=skip_check)
     book = project.book
-    study_id = _slug(book.title)
+    study_id = book.book_id or _slug(book.title)
 
     topics: list[dict] = []
     passages: list[dict] = []
     word_studies: list[dict] = []
     rabbinic_notes: list[dict] = []
     lexical_findings: list = []
+    used_ids: dict[str, int] = {}
 
-    passage_idx = 0
     word_idx = 0
     rabbinic_idx = 0
 
     for ch_num, chapter in enumerate(project.chapters, start=1):
-        topic_id = f"chapter-{ch_num}-{_slug(chapter.title)}"
+        topic_id = _allocate_id(used_ids, f"chapter-{_slug(chapter.title)}")
         topics.append(
             {
                 "id": topic_id,
@@ -239,26 +293,29 @@ def export_project_to_osf(
         chapter_passage_ids: list[str] = []
         for block in chapter.blocks:
             if isinstance(block, Verse):
-                passage_idx += 1
-                pid = f"p-{passage_idx}-{_slug(block.reference)}"
+                identity = _passage_identity(block.reference)
+                pid = _allocate_id(used_ids, identity["slug"])
                 chapter_passage_ids.append(pid)
-                passages.append(
-                    {
-                        "id": pid,
-                        "topic_id": topic_id,
-                        "reference": block.reference,
-                        "book": _book_from_ref(block.reference),
-                        "translation": block.translation or book.scripture.translation or "Public Domain",
-                        "title": block.reference,
-                        "lead": chapter.deck or "",
-                        "text": block.text.strip(),
-                        "themes": [],
-                        "location_ids": [],
-                        "word_bridge_ids": [],
-                        "rabbinic_ids": [],
-                        "parallel_ids": [],
-                    }
-                )
+                passage = {
+                    "id": pid,
+                    "topic_id": topic_id,
+                    "reference": block.reference,
+                    "book": identity["book"] or _book_from_ref(block.reference),
+                    "translation": block.translation or book.scripture.translation or "Public Domain",
+                    "title": block.reference,
+                    "lead": chapter.deck or "",
+                    "text": block.text.strip(),
+                    "themes": [],
+                    "location_ids": [],
+                    "word_bridge_ids": [],
+                    "rabbinic_ids": [],
+                    "parallel_ids": [],
+                }
+                if identity["osis"]:
+                    passage["osis"] = identity["osis"]
+                if identity["book_id"]:
+                    passage["book_id"] = identity["book_id"]
+                passages.append(passage)
             elif isinstance(block, WordCards):
                 for card in block.cards:
                     location = f"{chapter.path.as_posix()}:{block.line}"
@@ -268,7 +325,7 @@ def export_project_to_osf(
                     strong = _require_strongs(card, location, card_findings)
                     word_idx += 1
                     role = "hebrew" if strong.startswith("H") else "new-testament"
-                    wid = f"w-{word_idx}-{_slug(card.transliteration or card.term)}"
+                    wid = _allocate_id(used_ids, f"w-{strong.lower()}-{_slug(card.transliteration or card.term)}")
                     word_studies.append(
                         {
                             "id": wid,
@@ -292,7 +349,7 @@ def export_project_to_osf(
                     )
             elif isinstance(block, Note) and block.kind == "rabbis":
                 rabbinic_idx += 1
-                rid = f"r-{rabbinic_idx}-{_slug(block.heading or block.source or 'note')}"
+                rid = _allocate_id(used_ids, f"r-{_slug(block.heading or block.source or 'note')}")
                 rabbinic_notes.append(
                     {
                         "id": rid,
@@ -322,7 +379,7 @@ def export_project_to_osf(
 
     rights = {
         "scripture_translation": book.scripture.translation or "Public Domain",
-        "publisher_profile": profile or "custom",
+        "publisher_profile": chosen_profile or "custom",
         "copyright_notice": book.scripture.copyright_notice.strip() or "No copyright notice specified.",
         "provenance": f"Exported from open-bible-magazine-builder ({book.path.name}).",
     }
@@ -335,7 +392,7 @@ def export_project_to_osf(
         "title": book.title,
         "subtitle": book.subtitle or "",
         "series": book.series or "Open Bible Studies",
-        "study_number": 1,
+        "study_number": book.study_number or 1,
         "edition": book.edition or "2.0",
         "language": book.language or "en",
         "summary": book.subtitle or f"Exported from {book.title} via open-bible-magazine-builder.",
@@ -343,7 +400,7 @@ def export_project_to_osf(
         "evidence": {
             "verifier": "scripture-verify",
             "verifier_version": sv_version,
-            "verified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "verified_at": source_stamp(),
             "dimensions": dimensions,
             "findings_summary": {
                 "errors": len(report.errors) + len(lexical_errors),
@@ -360,8 +417,18 @@ def export_project_to_osf(
         "locations": [],
         "bibliography": [],
     }
-    study["content_hash"] = compute_content_hash(study)
-    problems = [finding for finding in validate_osf_data(study, verify_hash=True) if finding.severity == SV_ERROR]
+    if book.authors:
+        study["authors"] = list(book.authors)
+    if book.date:
+        study["date"] = book.date
+    if book.identifier:
+        study["identifier"] = book.identifier
+    study["content_hash"] = content_hash(study)
+    problems = [
+        finding
+        for finding in validate_osf_data(study, verify_hash=True)
+        if str(getattr(finding, "severity", "") or "") == "error"
+    ]
     if problems:
         detail = "; ".join(finding.message for finding in problems)
         raise ProjectError(f"OSF validation failed: {detail}")

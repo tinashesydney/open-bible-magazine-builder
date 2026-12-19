@@ -14,6 +14,13 @@
 | **[open-bible-magazine-builder](https://github.com/tinashesydney/open-bible-magazine-builder)** (this repo) | Markdown-to-A4 magazine PDF compiler, EPUB 3 exporter, and OSF v1 exporter |
 | **[covenant-explorer](https://github.com/tinashesydney/covenant-explorer)** | Interactive web workspace for any OSF v1 study |
 
+## What's New in v2.3
+
+- **EPUBCheck and Ace.** The EPUB stylesheet no longer uses `unicode-bidi`. Direction comes from `dir` on the element. Takeaway links inherit their box colour. Chapters, the table of contents, verse figures, and landmarks carry matching DPUB roles. `dcterms:conformsTo` is written only when `book.yaml` sets `conforms_to`.
+- **One Markdown pipeline.** PDF and EPUB share python-markdown (`extra`, `sane_lists`, `smarty`, `tables`). EPUB asks for XHTML, sanitizes the fragment, and checks that every XHTML document parses as XML. Local images are packaged; an image needs alt text.
+- **Stable books.** `book.yaml` can set `id`, `study_number`, `identifier`, `authors`, `date`, and `cover` (`book.schema.json`). Passage ids come from the Scripture reference. `content_hash` is RFC 8785 canonical JSON. `SOURCE_DATE_EPOCH` fixes EPUB, PDF, and OSF timestamps.
+- **Print presets and import.** `bible-mag build --preset` accepts `a4`, `a5`, `letter`, `kdp-6x9`, and `ingram-6x9`, with mirrored pages and `--pdf-variant` when WeasyPrint supports it. `bible-mag init` writes identity, `.gitignore`, and an optional GitHub workflow. `bible-mag import usfm` turns `\id`, `\c`, `\v`, `\p`, and `\q` into book Markdown.
+
 ## What's New in v2.2
 
 - **Honest OSF evidence.** Strong's fields must be a whole identifier. A Greek word with no number is not saved as Hebrew `H1`, and `G3056x` is not repaired into `G3056`. Lexical evidence comes from scripture-verify (`SV304` and malformed-number errors). Dimensions that were not checked stay `not_checked`. `rights.license` is the `license` value in `book.yaml`. Every translation actually quoted is listed in `sources`.

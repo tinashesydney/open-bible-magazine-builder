@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-bible-magazine"
-version = "2.2.0"
+version = "2.3.0"
 description = "Turn Markdown Bible study notes into magazine-style A4 teaching books (PDF), EPUB 3, and Open Study Format (OSF v1) JSON."
 readme = "README.md"
 license = "MIT"
@@ -27,7 +27,7 @@ dependencies = [
   "PyYAML>=6",
   "weasyprint>=62",
   "pyphen>=0.14",
-  "scripture-verify>=2.0.0",
+  "scripture-verify>=2.2.0",
 ]
 
 [project.optional-dependencies]

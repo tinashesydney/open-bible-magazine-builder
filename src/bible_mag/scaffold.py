@@ -2,31 +2,43 @@
 
 from __future__ import annotations
 
+import json
+import re
+import uuid
 from pathlib import Path
 
+from bible_mag.repro import source_datetime
+
 BOOK_YAML = """\
-title: A New Teaching Book
+id: {book_id}
+identifier: {identifier}
+title: {title}
 subtitle: Notes for a magazine-style study
 series: Open Bible Studies
 edition: Draft
-byline: A teaching book
+byline: {author}
+authors:
+  - {author}
+study_number: 1
+date: {date}
+license: MIT
 publisher: Open Bible Magazine
 theme: {theme}
+preset: {preset}
+profile: {profile}
 language: en
-header: A New Teaching Book
-footer: Open Bible Studies · A New Teaching Book
+header: {title}
+footer: Open Bible Studies · {title}
 cover_note: |
-  Public-domain Scripture
-  King James Version
+  {cover_note}
 # theme_overrides:
 #   accent: "#B8860B"
 scripture:
-  translation: KJV
+  translation: {translation}
   verse_limit: 1000
   word_percent_limit: 50
   copyright_notice: |
-    Scripture quotations marked KJV are from the King James Version,
-    which is in the public domain.
+    {copyright_notice}
 copyright: |
   Teaching prose in this draft is yours to revise.
   The Open Bible Magazine tools that built it are MIT licensed.
@@ -134,7 +146,68 @@ eyebrow: Psalm 23:1-2
 """
 
 
-def init_project(directory: Path, *, theme: str = "navy-gold", force: bool = False) -> Path:
+_GITIGNORE = """\
+*.pdf
+*.epub
+*.osf.json
+__pycache__/
+.DS_Store
+"""
+
+_GITHUB_WORKFLOW = """\
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install WeasyPrint system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \\
+            libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b \\
+            libffi-dev libjpeg-dev shared-mime-info
+      - name: Install bible-mag
+        run: python -m pip install open-bible-magazine
+      - name: Check the book
+        run: bible-mag check book.yaml
+"""
+
+
+def _yaml_plain(value: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'_-]*", value or ""):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _slug(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (value or "study").lower()).strip("-")
+    return cleaned or "study"
+
+
+def init_project(
+    directory: Path,
+    *,
+    theme: str = "navy-gold",
+    force: bool = False,
+    title: str | None = None,
+    author: str | None = None,
+    translation: str | None = None,
+    profile: str | None = None,
+    preset: str | None = None,
+    ci: str | None = None,
+) -> Path:
     """Create a book skeleton. Returns the new book.yaml path."""
 
     directory = Path(directory)
@@ -144,8 +217,43 @@ def init_project(directory: Path, *, theme: str = "navy-gold", force: bool = Fal
         )
     chapters = directory / "chapters"
     chapters.mkdir(parents=True, exist_ok=True)
+    book_title = (title or "A New Teaching Book").strip() or "A New Teaching Book"
+    book_author = (author or "A teaching book").strip() or "A teaching book"
+    book_translation = (translation or "KJV").strip() or "KJV"
+    book_preset = (preset or "a4").strip() or "a4"
+    book_profile = (profile or "").strip()
+    if book_translation.upper() in {"KJV", "ASV", "WEB"}:
+        copyright_notice = (
+            f"Scripture quotations marked {book_translation} are from the {book_translation}, "
+            "which is in the public domain."
+        )
+    else:
+        copyright_notice = (
+            f"Scripture quotations marked {book_translation} are included under the "
+            f"permission terms for {book_translation}."
+        )
     book = directory / "book.yaml"
-    book.write_text(BOOK_YAML.format(theme=theme), encoding="utf-8")
+    book.write_text(
+        BOOK_YAML.format(
+            theme=theme,
+            title=_yaml_plain(book_title),
+            author=_yaml_plain(book_author),
+            translation=_yaml_plain(book_translation),
+            preset=book_preset,
+            profile=_yaml_plain(book_profile) if book_profile else '""',
+            book_id=_slug(book_title),
+            identifier=f"urn:uuid:{uuid.uuid4()}",
+            date=source_datetime().date().isoformat(),
+            cover_note=f"Scripture quotations marked {book_translation}",
+            copyright_notice=copyright_notice,
+        ),
+        encoding="utf-8",
+    )
     (chapters / "01-the-opening.md").write_text(CHAPTER_ONE, encoding="utf-8")
     (chapters / "02-a-word-to-keep.md").write_text(CHAPTER_TWO, encoding="utf-8")
+    (directory / ".gitignore").write_text(_GITIGNORE, encoding="utf-8")
+    if ci == "github":
+        workflow = directory / ".github" / "workflows"
+        workflow.mkdir(parents=True, exist_ok=True)
+        (workflow / "ci.yml").write_text(_GITHUB_WORKFLOW, encoding="utf-8")
     return book

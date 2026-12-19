@@ -12,15 +12,17 @@ import re
 import uuid
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 from bible_mag import __version__
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
 from bible_mag.errors import ProjectError
-from bible_mag.load import Project
+from bible_mag.load import Project, _escapes_book_root
+from bible_mag.markdown_render import render_markdown
 from bible_mag.preflight import atomic_publish, preflight
+from bible_mag.repro import source_stamp, zip_date_time
 from bible_mag.sanitize import strip_unsafe_html
 from bible_mag.themes import NAVY_GOLD, Theme
 
@@ -30,25 +32,16 @@ _OPF_NS = "http://www.idpf.org/2007/opf"
 _DC_NS = "http://purl.org/dc/elements/1.1/"
 _CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
 
-_HEBREW = re.compile(
-    r"[\u0590-\u05FF](?:[\u0590-\u05FF\s\u05BE\u05C0\u05C3\u05F3\u05F4]*[\u0590-\u05FF])?"
-)
-_GREEK = re.compile(
-    r"[\u0370-\u03FF\u1F00-\u1FFF](?:[\u0370-\u03FF\u1F00-\u1FFF\s]*[\u0370-\u03FF\u1F00-\u1FFF])?"
-)
-_HEADING = re.compile(r"^(#{1,3})\s+(?!#)(.+?)\s*#*\s*$")
+_HEADING = re.compile(r"^(#{1,6})\s+(?!#)(.+?)\s*#*\s*$")
+_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+}
 _FENCE = re.compile(r"^[ ]{0,3}```")
-_BULLET = re.compile(r"^\s*[-*]\s+(.*\S)\s*$")
-_TOKEN = re.compile(
-    r"("
-    r"\*\*[^*\n]+?\*\*"
-    r"|__[^_\n]+?__"
-    r"|`[^`\n]+`"
-    r"|\[[^\]\n]+\]\([^)\s]+\)"
-    r"|(?<!\w)\*[^*\n]+?\*(?!\w)"
-    r"|(?<!\w)_[^_\n]+?_(?!\w)"
-    r")"
-)
 _EPUB_UUID_URL = "https://github.com/tinashesydney/open-bible-magazine-builder/epub/"
 
 
@@ -205,6 +198,43 @@ def _link_index(project: Project) -> _LinkIndex:
     return _LinkIndex(chapters)
 
 
+@dataclass
+class _ImageBin:
+    """Local Markdown images copied into the EPUB."""
+
+    items: list[tuple[str, str, bytes, str]] = field(default_factory=list)
+    by_source: dict[str, str] = field(default_factory=dict)
+    used_names: set[str] = field(default_factory=set)
+
+    def add(self, source: Path, *, properties: str = "") -> str:
+        key = str(source.resolve())
+        existing = self.by_source.get(key)
+        if existing:
+            return existing
+        suffix = source.suffix.lower()
+        media = _IMAGE_TYPES.get(suffix)
+        if media is None:
+            raise ProjectError(
+                f"Markdown image {source.name!r} uses an unsupported type. "
+                "Use png, jpeg, gif, svg, or webp."
+            )
+        stem = re.sub(r"[^a-z0-9]+", "-", source.stem.lower()).strip("-") or "image"
+        filename = f"{stem}{suffix}"
+        number = 2
+        while filename in self.used_names:
+            filename = f"{stem}-{number}{suffix}"
+            number += 1
+        self.used_names.add(filename)
+        href = f"images/{filename}"
+        try:
+            data = source.read_bytes()
+        except OSError as exc:
+            raise ProjectError(f"Could not read image {source}: {exc}") from exc
+        self.items.append((href, media, data, properties))
+        self.by_source[key] = href
+        return href
+
+
 def export_project_to_epub(
     project: Project,
     output: Path,
@@ -214,12 +244,15 @@ def export_project_to_epub(
 ) -> Path:
     """Write an EPUB 3 archive for `project`. Returns the output path."""
 
-    preflight(project, profile=profile, skip_check=skip_check)
+    chosen_profile = profile or project.book.profile or None
+    preflight(project, profile=chosen_profile, skip_check=skip_check)
     if not project.chapters:
         raise ProjectError("Cannot export EPUB 3: the book has no chapters.")
 
     output = Path(output)
     language = project.book.language or "en"
+    images = _ImageBin()
+    _add_cover_image(project, images)
     index = _link_index(project)
     chapters: list[tuple[str, str, str]] = []
     for number, (chapter, target) in enumerate(zip(project.chapters, index.chapters), start=1):
@@ -227,33 +260,62 @@ def export_project_to_epub(
             (
                 target.filename,
                 target.title,
-                _chapter_document(chapter, number, language, target, index),
+                _chapter_document(
+                    chapter,
+                    number,
+                    language,
+                    target,
+                    index,
+                    images,
+                    book_root=project.book.root,
+                ),
             )
         )
 
     nav_name = "nav.xhtml"
+    cover_name = "cover.xhtml"
     css_name = "styles.css"
     opf_name = "content.opf"
-    files: list[tuple[str, bytes]] = [
-        (f"OEBPS/{nav_name}", _nav_document(project, [(name, title) for name, title, _doc in chapters]).encode("utf-8")),
-        (f"OEBPS/{css_name}", _stylesheet(project).encode("utf-8")),
+    listed = [(name, title) for name, title, _doc in chapters]
+    documents = [
+        (f"OEBPS/{cover_name}", _cover_document(project, images)),
+        (f"OEBPS/{nav_name}", _nav_document(project, listed, images)),
+        (f"OEBPS/{css_name}", _stylesheet(project)),
+        *[(f"OEBPS/{name}", document) for name, _title, document in chapters],
     ]
-    files.extend((f"OEBPS/{name}", document.encode("utf-8")) for name, _title, document in chapters)
+    for name, document in documents:
+        _assert_well_formed(name, document)
+    files: list[tuple[str, bytes]] = [(name, document.encode("utf-8")) for name, document in documents]
+    files.extend((f"OEBPS/{href}", data) for href, _media, data, _properties in images.items)
     opf = _package_document(
         project,
         nav_name=nav_name,
+        cover_name=cover_name,
         css_name=css_name,
-        chapters=[(name, title) for name, title, _doc in chapters],
-    ).encode("utf-8")
+        chapters=listed,
+        images=images,
+    )
+    _assert_well_formed(f"OEBPS/{opf_name}", opf)
 
     entries = [
         ("mimetype", b"application/epub+zip", zipfile.ZIP_STORED),
         ("META-INF/container.xml", _container_document().encode("utf-8"), zipfile.ZIP_DEFLATED),
-        (f"OEBPS/{opf_name}", opf, zipfile.ZIP_DEFLATED),
+        (f"OEBPS/{opf_name}", opf.encode("utf-8"), zipfile.ZIP_DEFLATED),
         *[(name, data, zipfile.ZIP_DEFLATED) for name, data in files],
     ]
     atomic_publish(output, lambda temporary: _write_epub(temporary, entries))
     return output
+
+
+def _assert_well_formed(name: str, document: str) -> None:
+    """Refuse to pack an XHTML or OPF document that is not XML."""
+
+    if not name.endswith((".xhtml", ".opf", ".xml")):
+        return
+    try:
+        ET.fromstring(document.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ProjectError(f"{name} is not well-formed XML: {exc}") from exc
 
 
 def _write_epub(path: Path, entries: list[tuple[str, bytes, int]]) -> None:
@@ -261,14 +323,16 @@ def _write_epub(path: Path, entries: list[tuple[str, bytes, int]]) -> None:
 
     if not entries or entries[0][0] != "mimetype" or entries[0][2] != zipfile.ZIP_STORED:
         raise ProjectError("EPUB archive must start with an uncompressed mimetype entry.")
-    with zipfile.ZipFile(path, "w") as archive:
+    stamp = zip_date_time()
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name, data, method in entries:
-            info = zipfile.ZipInfo(filename=name, date_time=(1980, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo(filename=name, date_time=stamp)
             info.compress_type = method
             info.external_attr = 0o644 << 16
             info.extra = b""
             info.file_size = len(data)
             info.create_system = 0
+            info.flag_bits = 0x800 if method == zipfile.ZIP_DEFLATED else 0
             archive.writestr(info, data)
 
 
@@ -287,13 +351,15 @@ def _package_document(
     project: Project,
     *,
     nav_name: str,
+    cover_name: str,
     css_name: str,
     chapters: list[tuple[str, str]],
+    images: _ImageBin,
 ) -> str:
     book = project.book
     language = book.language or "en"
-    identifier = "urn:uuid:" + str(_book_uuid(project))
-    modified = datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    identifier = book.identifier or ("urn:uuid:" + str(_book_uuid(project)))
+    modified = source_stamp()
     direction = "rtl" if language.lower().startswith(("he", "ar", "fa")) else "ltr"
 
     metadata = [
@@ -302,10 +368,13 @@ def _package_document(
         f"<dc:language>{escape(language)}</dc:language>",
         f'<meta property="dcterms:modified">{modified}</meta>',
     ]
+    if book.date:
+        metadata.append(f"<dc:date>{escape(book.date)}</dc:date>")
     if book.subtitle:
         metadata.append(f"<dc:description>{escape(book.subtitle)}</dc:description>")
-    if book.byline:
-        metadata.append(f"<dc:creator>{escape(book.byline)}</dc:creator>")
+    creators = book.authors or ([book.byline] if book.byline else [])
+    for creator in creators:
+        metadata.append(f"<dc:creator>{escape(creator)}</dc:creator>")
     if book.publisher:
         metadata.append(f"<dc:publisher>{escape(book.publisher)}</dc:publisher>")
     rights = "\n\n".join(
@@ -335,11 +404,20 @@ def _package_document(
             ),
         ]
     )
+    # WCAG conformance is recorded only when book.yaml sets conforms_to.
+    if book.conforms_to:
+        metadata.append(f'<meta property="dcterms:conformsTo">{escape(book.conforms_to)}</meta>')
 
     manifest = [
+        f'<item id="cover" href="{escape(cover_name)}" media-type="application/xhtml+xml"/>',
         f'<item id="nav" href="{escape(nav_name)}" media-type="application/xhtml+xml" properties="nav"/>',
         f'<item id="css" href="{escape(css_name)}" media-type="text/css"/>',
     ]
+    for index, (href, media, _data, properties) in enumerate(images.items, start=1):
+        extra = f' properties="{escape(properties)}"' if properties else ""
+        manifest.append(
+            f'<item id="img-{index:02d}" href="{escape(href)}" media-type="{escape(media)}"{extra}/>'
+        )
     spine = ['<itemref idref="nav"/>']
     for index, (filename, _title) in enumerate(chapters, start=1):
         item_id = f"chap-{index:02d}"
@@ -373,12 +451,13 @@ def _book_uuid(project: Project) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_URL, _EPUB_UUID_URL + seed)
 
 
-def _nav_document(project: Project, chapters: list[tuple[str, str]]) -> str:
+def _nav_document(project: Project, chapters: list[tuple[str, str]], images: _ImageBin) -> str:
     book = project.book
     items = "\n".join(
         f"      <li><a href={quoteattr(filename)}>{escape(title)}</a></li>"
         for filename, title in chapters
     )
+    credit = book.byline or ", ".join(book.authors)
     header_bits = ['<header class="titlepage">']
     if book.series:
         header_bits.append(f'<p class="series">{escape(book.series)}</p>')
@@ -387,26 +466,40 @@ def _nav_document(project: Project, chapters: list[tuple[str, str]]) -> str:
     header_bits.append(f"<h1>{escape(book.title)}</h1>")
     if book.subtitle:
         header_bits.append(f'<p class="subtitle">{escape(book.subtitle)}</p>')
-    if book.byline:
-        header_bits.append(f'<p class="byline">{escape(book.byline)}</p>')
+    if credit:
+        header_bits.append(f'<p class="byline">{escape(credit)}</p>')
     header_bits.append("</header>")
 
     rights_blocks: list[str] = []
     for text in (book.scripture.copyright_notice, book.copyright):
-        rendered = prose_to_xhtml(text)
+        rendered = prose_to_xhtml(
+            text,
+            images=images,
+            base_dir=book.root,
+            book_root=book.root,
+        )
         if rendered:
             rights_blocks.append(rendered)
     rights = ""
     if rights_blocks:
         rights = '<section class="rights" epub:type="copyright-page"><h2>Rights</h2>' + "".join(rights_blocks) + "</section>"
 
+    first = chapters[0][0] if chapters else "cover.xhtml"
+    # The toc nav deliberately has no aria-labelledby: EPUBCheck reports RSC-005 for it.
     body = (
         "\n".join(header_bits)
         + "\n"
-        + '<nav epub:type="toc" id="toc">\n'
+        + '<nav epub:type="toc" role="doc-toc" id="toc">\n'
         + "  <h2>Contents</h2>\n"
         + "  <ol>\n"
         + f"{items}\n"
+        + "  </ol>\n"
+        + "</nav>\n"
+        + '<nav epub:type="landmarks" hidden="hidden">\n'
+        + "  <ol>\n"
+        + '    <li><a epub:type="cover" role="doc-cover" href="cover.xhtml">Cover</a></li>\n'
+        + '    <li><a epub:type="toc" role="doc-toc" href="#toc">Table of Contents</a></li>\n'
+        + f'    <li><a epub:type="bodymatter" href={quoteattr(first)}>Body Matter</a></li>\n'
         + "  </ol>\n"
         + "</nav>\n"
         + rights
@@ -414,60 +507,124 @@ def _nav_document(project: Project, chapters: list[tuple[str, str]]) -> str:
     return _xhtml_document(f"{book.title} — Contents" if book.title else "Contents", book.language, body)
 
 
-def _chapter_document(chapter, index: int, language: str, target: _ChapterTarget, index_map: _LinkIndex) -> str:
+def _cover_document(project: Project, images: _ImageBin) -> str:
+    book = project.book
+    image = ""
+    for href, _media, _data, properties in images.items:
+        if properties == "cover-image":
+            image = f'<img src={quoteattr(href)} alt={quoteattr(book.title or "Cover")}/>'
+            break
+    credit = book.byline or ", ".join(book.authors)
+    bits = ['<section class="cover" epub:type="cover" role="doc-cover">']
+    if image:
+        bits.append(image)
+    if book.series:
+        bits.append(f'<p class="series">{escape(book.series)}</p>')
+    bits.append(f"<h1>{escape(book.title)}</h1>")
+    if book.subtitle:
+        bits.append(f'<p class="subtitle">{escape(book.subtitle)}</p>')
+    if credit:
+        bits.append(f'<p class="byline">{escape(credit)}</p>')
+    bits.append("</section>")
+    return _xhtml_document(book.title or "Cover", book.language, "\n".join(bits))
+
+
+def _add_cover_image(project: Project, images: _ImageBin) -> None:
+    cover = (project.book.cover or "").strip()
+    if not cover:
+        return
+    path = Path(cover)
+    absolute = path if path.is_absolute() else project.book.root / path
+    if not absolute.is_file() or _escapes_book_root(path, project.book.root):
+        raise ProjectError(f"Cover image not found: {cover}")
+    images.add(absolute, properties="cover-image")
+
+
+def _chapter_document(
+    chapter,
+    index: int,
+    language: str,
+    target: _ChapterTarget,
+    index_map: _LinkIndex,
+    images: _ImageBin,
+    *,
+    book_root: Path,
+) -> str:
     chunks: list[str] = []
     anchors = list(target.anchor_ids)
+    chapter_path = chapter.path if chapter.path.is_absolute() else book_root / chapter.path
 
     def resolve_link(href: str) -> str | None:
         return index_map.rewrite(target, href)
 
+    context = _RenderContext(
+        anchors=anchors,
+        resolve_link=resolve_link,
+        images=images,
+        base_dir=chapter_path.parent,
+        book_root=book_root,
+    )
+
     for block in chapter.blocks:
-        rendered = _render_block(block, anchors=anchors, resolve_link=resolve_link)
+        rendered = _render_block(block, context)
         if rendered:
             chunks.append(rendered)
     deck = f'<p class="deck">{escape(chapter.deck)}</p>' if chapter.deck else ""
     title = chapter.title or f"Chapter {index}"
+    title_id = f"chapter-{index}-title"
     body = (
-        f'<article class="chapter" id="chapter-{index}" epub:type="chapter">\n'
+        f'<section class="chapter" id="chapter-{index}" epub:type="chapter" '
+        f'role="doc-chapter" aria-labelledby="{title_id}">\n'
         "<header>\n"
         f'<p class="chapter-number">{chapter.number:02d}</p>\n'
-        f"<h1>{escape(title)}</h1>\n"
+        f'<h1 id="{title_id}">{escape(title)}</h1>\n'
         f"{deck}\n"
         "</header>\n"
         + "\n".join(chunks)
-        + "\n</article>"
+        + "\n</section>"
     )
+    if anchors:
+        raise ProjectError(
+            f"{chapter.path.as_posix()}: {len(anchors)} heading link target(s) were not written into the chapter."
+        )
     return _xhtml_document(title, language, body)
 
 
-def _render_block(block, *, anchors: list[str], resolve_link) -> str:
+@dataclass
+class _RenderContext:
+    anchors: list[str]
+    resolve_link: object
+    images: _ImageBin
+    base_dir: Path
+    book_root: Path
+
+
+def _render_block(block, context: _RenderContext) -> str:
     if isinstance(block, Prose):
-        return prose_to_xhtml(block.markdown, anchors=anchors, resolve_link=resolve_link)
+        return prose_to_xhtml(block.markdown, context=context)
     if isinstance(block, Verse):
-        return _verse(block, anchors=anchors, resolve_link=resolve_link)
+        return _verse(block, context)
     if isinstance(block, WordCards):
         return _word_cards(block)
     if isinstance(block, Takeaways):
-        return _takeaways(block, resolve_link=resolve_link)
+        return _takeaways(block, context)
     if isinstance(block, Note):
-        return _note(block, anchors=anchors, resolve_link=resolve_link)
+        return _note(block, context)
     if isinstance(block, Graphic):
         return _graphic(block)
     return ""
 
 
-def _verse(block: Verse, *, anchors: list[str], resolve_link) -> str:
+def _verse(block: Verse, context: _RenderContext) -> str:
     label = block.reference
     if block.translation:
         label = f"{label} · {block.translation}"
-    body = prose_to_xhtml(block.text, anchors=anchors, resolve_link=resolve_link) or (
-        f"<p>{inline(block.text, resolve_link=resolve_link)}</p>"
-    )
+    body = prose_to_xhtml(block.text, context=context) or f"<p>{escape(block.text)}</p>"
     return (
-        '<section class="verse" epub:type="epigraph">'
-        f'<p class="vref">{escape(label)}</p>'
-        f"{body}"
-        "</section>"
+        '<figure class="verse">'
+        f"<blockquote>{body}</blockquote>"
+        f"<figcaption><cite>{escape(label)}</cite></figcaption>"
+        "</figure>"
     )
 
 
@@ -489,8 +646,8 @@ def _word_cards(group: WordCards) -> str:
     return f'<section class="words">{"".join(cards)}</section>'
 
 
-def _takeaways(block: Takeaways, *, resolve_link) -> str:
-    items = "".join(f"<li>{inline(item, resolve_link=resolve_link)}</li>" for item in block.items)
+def _takeaways(block: Takeaways, context: _RenderContext) -> str:
+    items = "".join(f"<li>{_inline_xhtml(item, context)}</li>" for item in block.items)
     return (
         '<section class="takeaways">'
         f"<h2>{escape(block.heading)}</h2>"
@@ -499,10 +656,10 @@ def _takeaways(block: Takeaways, *, resolve_link) -> str:
     )
 
 
-def _note(block: Note, *, anchors: list[str], resolve_link) -> str:
+def _note(block: Note, context: _RenderContext) -> str:
     kind = "rabbis" if block.kind == "rabbis" else "teachers"
     source = f'<p class="source">{escape(block.source)}</p>' if block.source else ""
-    body = prose_to_xhtml(block.body, anchors=anchors, resolve_link=resolve_link)
+    body = prose_to_xhtml(block.body, context=context)
     return (
         f'<aside class="note {kind}">'
         f"<h2>{escape(block.heading)}</h2>"
@@ -530,104 +687,144 @@ def _graphic(block: Graphic) -> str:
     )
 
 
-def prose_to_xhtml(markdown: str, *, anchors: list[str] | None = None, resolve_link=None) -> str:
-    """Convert a Markdown fragment to a well-formed XHTML fragment."""
+def prose_to_xhtml(
+    markdown: str,
+    *,
+    anchors: list[str] | None = None,
+    resolve_link=None,
+    context: _RenderContext | None = None,
+    images: _ImageBin | None = None,
+    base_dir: Path | None = None,
+    book_root: Path | None = None,
+) -> str:
+    """Convert a Markdown fragment with the shared XHTML Markdown configuration."""
 
-    markdown = strip_unsafe_html(markdown or "")
-    if not markdown.strip():
+    if context is None:
+        context = _RenderContext(
+            anchors=anchors if anchors is not None else [],
+            resolve_link=resolve_link,
+            images=images or _ImageBin(),
+            base_dir=base_dir or Path(),
+            book_root=book_root or base_dir or Path(),
+        )
+    elif anchors is not None:
+        context.anchors = anchors
+    rendered = render_markdown(markdown or "", xhtml=True)
+    if not rendered.strip():
         return ""
-    parts: list[str] = []
-    paragraph: list[str] = []
-    bullets: list[str] = []
-    in_code = False
+    return _postprocess_fragment(rendered, context)
 
-    def flush_paragraph() -> None:
-        if paragraph:
-            parts.append(f"<p>{inline(' '.join(paragraph), resolve_link=resolve_link)}</p>")
-            paragraph.clear()
 
-    def flush_bullets() -> None:
-        if bullets:
-            items = "".join(f"<li>{inline(item, resolve_link=resolve_link)}</li>" for item in bullets)
-            parts.append(f"<ul>{items}</ul>")
-            bullets.clear()
+def _inline_xhtml(text: str, context: _RenderContext) -> str:
+    rendered = prose_to_xhtml(text, context=context)
+    match = re.fullmatch(r"<p>(.*)</p>", rendered, flags=re.S)
+    return match.group(1) if match else rendered
 
-    for line in markdown.splitlines():
-        if _FENCE.match(line):
-            flush_paragraph()
-            flush_bullets()
-            in_code = not in_code
+
+def _postprocess_fragment(fragment: str, context: _RenderContext) -> str:
+    try:
+        root = ET.fromstring(f"<div>{fragment}</div>")
+    except ET.ParseError as exc:
+        raise ProjectError(f"Markdown did not become well-formed XHTML: {exc}") from exc
+    _rewrite_tree(root, context)
+    return _inner_xml(root)
+
+
+def _rewrite_tree(parent: ET.Element, context: _RenderContext) -> None:
+    for child in list(parent):
+        _rewrite_tree(child, context)
+        if child.tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            if context.anchors:
+                child.set("id", context.anchors.pop(0))
+            elif not child.get("id"):
+                child.set("id", _slug_heading("".join(child.itertext())))
+        elif child.tag == "a":
+            href = child.get("href") or ""
+            if not href:
+                _unwrap(parent, child)
+                continue
+            if href.startswith("#"):
+                if not _safe_fragment(href):
+                    _unwrap(parent, child)
+                continue
+            if context.resolve_link is not None and not href.lower().startswith(("http://", "https://", "mailto:")):
+                resolved = context.resolve_link(href)
+                if resolved:
+                    child.set("href", resolved)
+                else:
+                    _unwrap(parent, child)
+            elif not _safe_href(href):
+                _unwrap(parent, child)
+        elif child.tag == "img":
+            _rewrite_image(parent, child, context)
+
+
+def _rewrite_image(parent: ET.Element, child: ET.Element, context: _RenderContext) -> None:
+    src = (child.get("src") or "").strip()
+    alt = (child.get("alt") or "").strip()
+    if not alt:
+        raise ProjectError(
+            f"Markdown image {src or '(missing source)'!r} needs non-empty alt text."
+        )
+    lowered = src.lower()
+    if lowered.startswith(("http://", "https://")):
+        child.set("alt", alt)
+        return
+    source = _locate_image(src, context.base_dir, context.book_root)
+    child.set("src", context.images.add(source))
+    child.set("alt", alt)
+
+
+def _locate_image(src: str, base_dir: Path, book_root: Path) -> Path:
+    raw = Path(src)
+    candidates = [raw] if raw.is_absolute() else [base_dir / raw, book_root / raw]
+    for candidate in candidates:
+        if _escapes_book_root(candidate, book_root):
             continue
-        heading = None if in_code else _HEADING.match(line)
-        bullet = None if in_code else _BULLET.match(line)
-        if heading:
-            flush_paragraph()
-            flush_bullets()
-            level = len(heading.group(1))
-            tag = "h3" if level >= 3 else "h2"
-            title = heading.group(2).strip()
-            if anchors is not None:
-                if not anchors:
-                    raise ProjectError(f"Heading {title!r} has no precomputed identifier.")
-                ident = anchors.pop(0)
-            else:
-                ident = _slug_heading(title)
-            parts.append(f'<{tag} id="{escape(ident)}">{inline(title, resolve_link=resolve_link)}</{tag}>')
-        elif bullet:
-            flush_paragraph()
-            bullets.append(bullet.group(1).strip())
-        elif not line.strip():
-            flush_paragraph()
-            flush_bullets()
+        if candidate.is_file():
+            return candidate
+    raise ProjectError(f"Markdown image {src!r} was not found in the book.")
+
+
+def _unwrap(parent: ET.Element, child: ET.Element) -> None:
+    index = list(parent).index(child)
+    text = child.text or ""
+    tail = child.tail or ""
+    grandchildren = list(child)
+    parent.remove(child)
+    if text:
+        if index == 0:
+            parent.text = (parent.text or "") + text
         else:
-            flush_bullets()
-            paragraph.append(strip_unsafe_html(line).strip())
-    flush_paragraph()
-    flush_bullets()
-    return "\n".join(parts)
+            previous = parent[index - 1]
+            previous.tail = (previous.tail or "") + text
+    for offset, grandchild in enumerate(grandchildren):
+        parent.insert(index + offset, grandchild)
+    if grandchildren:
+        grandchildren[-1].tail = (grandchildren[-1].tail or "") + tail
+    elif index == 0:
+        parent.text = (parent.text or "") + tail
+    else:
+        previous = parent[index - 1]
+        previous.tail = (previous.tail or "") + tail
 
 
-def inline(text: str, *, resolve_link=None) -> str:
-    """Escape text and render a small inline Markdown subset as XHTML."""
-
-    text = strip_unsafe_html(text or "")
-    if not text:
-        return ""
-    pieces: list[str] = []
-    cursor = 0
-    for match in _TOKEN.finditer(text):
-        pieces.append(_scripts(escape(text[cursor : match.start()])))
-        token = match.group(0)
-        if token.startswith("**"):
-            pieces.append(f"<strong>{_scripts(escape(token[2:-2]))}</strong>")
-        elif token.startswith("__"):
-            pieces.append(f"<strong>{_scripts(escape(token[2:-2]))}</strong>")
-        elif token.startswith("`"):
-            pieces.append(f"<code>{escape(token[1:-1])}</code>")
-        elif token.startswith("["):
-            label, href = token[1:].split("](", 1)
-            href = href[:-1]
-            resolved = resolve_link(href) if resolve_link is not None else (href if _safe_href(href) else None)
-            if resolved:
-                pieces.append(f"<a href={quoteattr(resolved)}>{_scripts(escape(label))}</a>")
-            else:
-                pieces.append(_scripts(escape(token)))
-        else:
-            pieces.append(f"<em>{_scripts(escape(token[1:-1]))}</em>")
-        cursor = match.end()
-    pieces.append(_scripts(escape(text[cursor:])))
-    return "".join(pieces)
+def _inner_xml(element: ET.Element) -> str:
+    parts: list[str] = []
+    if element.text:
+        parts.append(escape(element.text))
+    for child in element:
+        parts.append(ET.tostring(child, encoding="unicode", short_empty_elements=True))
+        if child.tail:
+            parts.append(escape(child.tail))
+    return "".join(parts)
 
 
-def _scripts(escaped: str) -> str:
-    escaped = _HEBREW.sub(
-        lambda match: f'<span xml:lang="he" lang="he" dir="rtl">{match.group(0)}</span>',
-        escaped,
-    )
-    return _GREEK.sub(
-        lambda match: f'<span xml:lang="grc" lang="grc">{match.group(0)}</span>',
-        escaped,
-    )
+def _safe_fragment(url: str) -> bool:
+    fragment = url[1:]
+    if not fragment or any(char in fragment for char in (' ', '"', "'", "<", ">", "\\")):
+        return False
+    return True
 
 
 def _safe_href(url: str) -> bool:
@@ -691,10 +888,8 @@ a {{ color: {theme.rabbi}; }}
   font-style: italic;
   color: {theme.ink};
 }}
-[dir="rtl"],
-span[lang="he"],
-span[lang="grc"] {{
-  unicode-bidi: isolate;
+span[lang="he"] {{
+  font-size: 1.05em;
 }}
 .verse,
 .word {{
@@ -728,7 +923,7 @@ span[lang="grc"] {{
   color: {theme.ink};
   margin: 0;
 }}
-.orig[dir="rtl"] {{ text-align: right; unicode-bidi: isolate; }}
+.orig[dir="rtl"] {{ text-align: right; }}
 .tr, .st {{
   margin: 0.15rem 0;
   color: {theme.muted};
@@ -742,6 +937,7 @@ span[lang="grc"] {{
   margin: 1.4rem 0;
 }}
 .takeaways h2 {{ color: {theme.accent_bright}; margin-top: 0; }}
+.takeaways a {{ color: inherit; text-decoration: underline; }}
 .note {{
   background: {theme.rabbi_bg};
   border-top: 3px solid {theme.rabbi};
@@ -759,6 +955,5 @@ span[lang="grc"] {{
   color: {theme.muted};
   margin-top: 2rem;
 }}
-span[lang="he"] {{ font-size: 1.05em; unicode-bidi: isolate; }}
-span[lang="grc"] {{ unicode-bidi: isolate; }}
+span[dir="rtl"] {{ text-align: start; }}
 """.strip() + "\n"

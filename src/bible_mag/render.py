@@ -5,23 +5,15 @@ from __future__ import annotations
 import html
 import re
 
-import markdown
-
+from bible_mag import __version__
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
 from bible_mag.css import build_css
 from bible_mag.infographics import render_infographic
 from bible_mag.load import Project
-from bible_mag.sanitize import strip_unsafe_html
+from bible_mag.markdown_render import render_markdown
+from bible_mag.presets import get_preset
+from bible_mag.repro import source_stamp
 from bible_mag.themes import NAVY_GOLD
-
-_MD = markdown.Markdown(extensions=["extra", "sane_lists", "smarty", "tables"])
-_HEBREW = re.compile(
-    r"[\u0590-\u05FF](?:[\u0590-\u05FF\s\u05BE\u05C0\u05C3\u05F3\u05F4]*[\u0590-\u05FF])?"
-)
-_GREEK = re.compile(
-    r"[\u0370-\u03FF\u1F00-\u1FFF](?:[\u0370-\u03FF\u1F00-\u1FFF\s]*[\u0370-\u03FF\u1F00-\u1FFF])?"
-)
-_TAG = re.compile(r"(<[^>]+>)")
 
 DEFAULT_READING_NOTE = (
     "Cream panels are the biblical text. Word cards pause on a Hebrew or Greek word. "
@@ -30,19 +22,29 @@ DEFAULT_READING_NOTE = (
 )
 
 
-def render_html(project: Project) -> str:
+def render_html(project: Project, *, preset: str | None = None) -> str:
     """Return a complete HTML document ready for WeasyPrint."""
 
     book = project.book
     theme = book.theme or NAVY_GOLD
+    page = get_preset(preset or book.preset or "a4")
     toc_rows, body = _chapters(project)
+    stamp = source_stamp()
+    authors = book.authors or ([book.byline] if book.byline else [])
+    author_meta = "".join(
+        f'<meta name="author" content="{html.escape(author)}">' for author in authors
+    )
     parts = [
         "<!DOCTYPE html>",
         f'<html lang="{html.escape(book.language or "en")}">',
         "<head>",
         '<meta charset="utf-8">',
         f"<title>{html.escape(book.title)}</title>",
-        f"<style>{build_css(theme, book.header, book.footer)}</style>",
+        f'<meta name="generator" content="open-bible-magazine {html.escape(__version__)}">',
+        f'<meta name="dcterms.created" content="{stamp}">',
+        f'<meta name="dcterms.modified" content="{stamp}">',
+        author_meta,
+        f"<style>{build_css(theme, book.header, book.footer, preset=page)}</style>",
         "</head>",
         "<body>",
         _cover(project),
@@ -51,17 +53,6 @@ def render_html(project: Project) -> str:
         "</body></html>",
     ]
     return "\n".join(parts)
-
-
-def render_markdown(text: str) -> str:
-    """Convert a Markdown fragment to HTML."""
-
-    stripped = strip_unsafe_html(text).strip()
-    if not stripped:
-        return ""
-    _MD.reset()
-    rendered = strip_unsafe_html(_MD.convert(stripped))
-    return _wrap_scripts(rendered)
 
 
 def _chapters(project: Project) -> tuple[str, str]:
@@ -277,21 +268,3 @@ def _stamp_headings(rendered: str, anchors: list[str]) -> str:
     return re.sub(r"<h2>(.*?)</h2>", replace, rendered, flags=re.S)
 
 
-def _wrap_scripts(html_text: str) -> str:
-    parts = _TAG.split(html_text)
-    out: list[str] = []
-    in_svg = False
-    for part in parts:
-        if part.startswith("<svg"):
-            in_svg = True
-            out.append(part)
-        elif part.startswith("</svg"):
-            in_svg = False
-            out.append(part)
-        elif part.startswith("<") or in_svg:
-            out.append(part)
-        else:
-            wrapped = _HEBREW.sub(lambda match: f'<span lang="he" dir="rtl">{match.group(0)}</span>', part)
-            wrapped = _GREEK.sub(lambda match: f'<span lang="grc">{match.group(0)}</span>', wrapped)
-            out.append(wrapped)
-    return "".join(out)

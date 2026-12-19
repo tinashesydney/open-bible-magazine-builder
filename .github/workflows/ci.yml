@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -27,12 +30,12 @@ jobs:
             libopenjp2-7-dev \
             shared-mime-info
 
-      # Install scripture-verify from main so lexical checks match the current
-      # verifier, including SV304, rather than a pinned 2.0.0-era commit.
+      # Pin scripture-verify. v2.2.0 (this commit) omits SV504; v2.3.0 restores
+      # it as a warning. Do not float on @main.
       - name: Install scripture-verify
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@main"
+          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@c5455b5e749ea5ca38cef46bd5534f2e09163453"
 
       - name: Install the package
         run: python -m pip install -e ".[dev]"

@@ -11,7 +11,13 @@ from bible_mag.render import render_html
 from bible_mag.renderers import Renderer, WeasyPrintRenderer
 
 
-def prepare(book_path: Path, *, skip_check: bool = False) -> tuple[Project, Report, str]:
+def prepare(
+    book_path: Path,
+    *,
+    skip_check: bool = False,
+    preset: str | None = None,
+    profile: str | None = None,
+) -> tuple[Project, Report, str]:
     """Load a project, assess it, and render HTML.
 
     Quota and copyright failures stop the build unless `skip_check` is set.
@@ -20,8 +26,13 @@ def prepare(book_path: Path, *, skip_check: bool = False) -> tuple[Project, Repo
     """
 
     project = load_project(book_path)
-    report = preflight(project, skip_check=skip_check)
-    return project, report, render_html(project)
+    report = preflight(
+        project,
+        profile=profile or project.book.profile or None,
+        skip_check=skip_check,
+    )
+    chosen = preset or project.book.preset or "a4"
+    return project, report, render_html(project, preset=chosen)
 
 
 def build_pdf(
@@ -31,17 +42,31 @@ def build_pdf(
     skip_check: bool = False,
     html_path: Path | None = None,
     renderer: Renderer | None = None,
+    preset: str | None = None,
+    pdf_variant: str | None = None,
+    profile: str | None = None,
 ) -> Report:
     """Write a print-ready A4 PDF. Returns the compliance report.
 
     `renderer` defaults to :class:`bible_mag.renderers.WeasyPrintRenderer`.
     """
 
-    _project, report, document = prepare(book_path, skip_check=skip_check)
+    _project, report, document = prepare(
+        book_path,
+        skip_check=skip_check,
+        preset=preset,
+        profile=profile,
+    )
     output = Path(output)
     engine = renderer if renderer is not None else WeasyPrintRenderer()
     base_url = Path(book_path).resolve().parent
-    atomic_publish(output, lambda temporary: engine.render(document, temporary, base_url=base_url))
+    def _render(temporary: Path) -> None:
+        if pdf_variant:
+            engine.render(document, temporary, base_url=base_url, pdf_variant=pdf_variant)
+        else:
+            engine.render(document, temporary, base_url=base_url)
+
+    atomic_publish(output, _render)
     if html_path is not None:
         atomic_publish(
             Path(html_path),
