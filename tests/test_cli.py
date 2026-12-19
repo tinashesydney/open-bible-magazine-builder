@@ -2,9 +2,15 @@ import json
 
 from bible_mag.cli import main
 
-from helpers import SAMPLE, write_book
+from helpers import ROOT, SAMPLE, write_book
 
 PROSE = "Teaching prose fills the page so the quotation stays a minority. " * 30
+
+
+def test_check_accepts_a_relative_book_path(monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    assert main(["check", "examples/covenant-blessing-sample/book.yaml"]) == 0
+    assert "PASS" in capsys.readouterr().out
 
 
 def test_check_json_on_the_sample(capsys):

@@ -84,12 +84,15 @@ def load_project(path: Path) -> Project:
     can print them in one report.
     """
 
-    path = Path(path)
+    requested = Path(path)
+    # A relative book path is relative to the process working directory.
+    # Joining it onto its own parent would look for book.yaml inside itself.
+    path = requested if requested.is_absolute() else Path.cwd() / requested
     status, resolved = book_resource_status(path, path.parent)
     if status == "escape":
-        raise ProjectError(f"Book file resolves outside its directory: {path}")
+        raise ProjectError(f"Book file resolves outside its directory: {requested}")
     if status != "ok" or resolved is None:
-        raise ProjectError(f"Book file not found: {path}")
+        raise ProjectError(f"Book file not found: {requested}")
     try:
         raw = resolved.read_bytes()
     except OSError as exc:

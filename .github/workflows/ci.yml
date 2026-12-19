@@ -30,16 +30,15 @@ jobs:
             libopenjp2-7-dev \
             shared-mime-info
 
-      # scripture-verify 2.3.0 is not on PyPI. Install the pinned commit before
+      # scripture-verify is not on PyPI. Install the pinned v2.4.0 commit before
       # the package so pip can satisfy scripture-verify>=2.3.0. Do not float
-      # on @main. v2.3.0 restores SV504 as a warning and publishes the JCS
-      # interface.
+      # on @main.
       - name: Install the package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@90e9ea692486e80310bc4c30d54030daa5da14d3"
+          python -m pip install "scripture-verify @ git+https://github.com/tinashesydney/scripture-verify.git@9ab9891f71d1653f1b59637c24d615b514904726"
           python -m pip install -e ".[dev]"
-          python -c "import scripture_verify; assert scripture_verify.__version__ == '2.3.0', scripture_verify.__version__"
+          python -c "import scripture_verify; assert scripture_verify.__version__ == '2.4.0', scripture_verify.__version__"
 
       - name: Run tests
         run: pytest
