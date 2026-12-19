@@ -97,11 +97,23 @@ def build_css(theme: Theme, header: str, footer: str, *, preset: str | PrintPres
 
 
 def css_string(value: str) -> str:
-    """Escape a running header or footer for a CSS `content` string."""
+    """Escape a running header or footer for a CSS ``content`` string.
 
-    cleaned = value.replace("@@", "").replace("\\", "\\\\").replace('"', '\\"')
-    cleaned = cleaned.replace("\r", " ").replace("\n", " ")
-    return f'"{cleaned}"'
+    ``<``, ``>``, ``&``, quotes, backslashes, and control characters are CSS
+    hex escapes (``\\3c ``, ``\\3e ``, ``\\26 ``). A book title, series,
+    header, or footer therefore cannot close the surrounding ``<style>``
+    element or point a PDF attachment at a local file.
+    """
+
+    text = (value or "").replace("@@", "").replace("\r", " ").replace("\n", " ")
+    pieces: list[str] = []
+    for char in text:
+        code = ord(char)
+        if char in '\\"<>&' or code < 0x20 or code == 0x7F:
+            pieces.append(f"\\{code:x} ")
+        else:
+            pieces.append(char)
+    return '"' + "".join(pieces) + '"'
 
 
 _STYLESHEET = """
@@ -577,7 +589,7 @@ p.vref {
   font-size: 8.5pt;
   letter-spacing: 1.3px;
   text-transform: uppercase;
-  color: @@ACCENT@@;
+  color: @@INK@@;
   margin: 0 0 1.8mm;
   break-after: avoid;
   page-break-after: avoid;
@@ -618,7 +630,7 @@ div.word div.tr {
   font-family: "Montserrat", sans-serif;
   font-weight: 700;
   font-size: 10.6pt;
-  color: @@ACCENT@@;
+  color: @@INK@@;
   margin-top: 1mm;
 }
 div.word div.st {

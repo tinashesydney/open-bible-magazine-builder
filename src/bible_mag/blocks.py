@@ -119,7 +119,7 @@ def parse_chapter(
 
     try:
         meta, body, line_offset = split_frontmatter(text)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         chapter = Chapter(path=path, number=number, title=title or path.stem, deck=deck)
         chapter.errors.append(f"{_loc(path, 1)}: {exc}")
         return chapter
@@ -136,7 +136,7 @@ def parse_chapter(
             if parsed_number < 1:
                 raise ValueError
             number = parsed_number
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             number_error = "chapter number must be a positive integer."
 
     chapter = Chapter(path=path, number=number, title=resolved_title, deck=resolved_deck)
@@ -174,8 +174,13 @@ def split_frontmatter(text: str) -> tuple[dict, str, int]:
         if lines[index].strip() == "---":
             import yaml
 
+            from bible_mag.yaml_limits import load_capped_yaml
+
             raw = "\n".join(lines[1:index])
-            loaded = yaml.safe_load(raw) if raw.strip() else {}
+            try:
+                loaded = load_capped_yaml(raw, label="chapter frontmatter") if raw.strip() else {}
+            except (yaml.YAMLError, OverflowError) as exc:
+                raise ValueError(f"Could not parse chapter frontmatter: {exc}") from exc
             if loaded is None:
                 loaded = {}
             if not isinstance(loaded, dict):

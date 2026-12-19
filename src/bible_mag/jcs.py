@@ -1,24 +1,31 @@
 """RFC 8785 JSON Canonicalization Scheme (JCS).
 
-The canonical bytes match ``json.dumps(..., sort_keys=True,
-separators=(',', ':'), ensure_ascii=False)`` for the strings, booleans,
-nulls, and integers this project stores, and they match JavaScript
-``JSON.stringify`` of a recursively key-sorted object. Object keys are
-ordered by UTF-16 code units, which is the RFC 8785 rule and the order
-``scripture-verify`` and ``covenant-explorer`` hash.
+Canonical bytes and ``content_hash`` come from ``scripture-verify`` 2.3.0's
+JCS implementation (``canonical_dumps`` and ``compute_content_hash``). The
+local encoder below is the ES6 ``Number::toString`` fallback used only when
+that package is not importable. It does not use Python's ``format`` precision,
+which rewrites ``1e-7`` as ``9.9999999999999995e-8`` and breaks subnormals.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import re
 from typing import Any
+
+_MAX_SAFE_INTEGER = 2**53 - 1
+_EXPONENT = re.compile(r"e([+-])(\d+)$")
 
 
 def canonicalize(value: Any) -> str:
     """Return the RFC 8785 canonical JSON text for `value`."""
 
-    return _encode(value)
+    try:
+        from scripture_verify.jcs import canonical_dumps
+    except ImportError:
+        return _encode(value)
+    return canonical_dumps(value)
 
 
 def content_hash(study: dict) -> str:
@@ -28,12 +35,20 @@ def content_hash(study: dict) -> str:
     ``scripture-verify.compute_content_hash`` and covenant-explorer publish.
     """
 
+    try:
+        from scripture_verify import compute_content_hash
+    except ImportError:
+        return _local_content_hash(study)
+    return compute_content_hash(study)
+
+
+def _local_content_hash(study: dict) -> str:
     payload = {
         key: item
         for key, item in study.items()
         if key not in {"content_hash", "evidence"}
     }
-    digest = hashlib.sha256(canonicalize(payload).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(_encode(payload).encode("utf-8")).hexdigest()
     return "sha256:" + digest
 
 
@@ -43,6 +58,10 @@ def _encode(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
+        if abs(value) > _MAX_SAFE_INTEGER:
+            raise ValueError(
+                f"integer {value} is outside the portable range ±(2^53-1)"
+            )
         return str(value)
     if isinstance(value, float):
         return _encode_number(value)
@@ -68,6 +87,8 @@ def _encode_string(text: str) -> str:
     out = ['"']
     for char in text:
         code = ord(char)
+        if 0xD800 <= code <= 0xDFFF:
+            raise ValueError("lone UTF-16 surrogate is not portable JSON")
         if char == '"':
             out.append('\\"')
         elif char == "\\":
@@ -91,24 +112,65 @@ def _encode_string(text: str) -> str:
 
 
 def _encode_number(number: float) -> str:
-    """ES6 number serialization used by RFC 8785 for finite floats."""
+    """ES6 ``Number::toString`` serialization used by RFC 8785."""
 
     if math.isnan(number) or math.isinf(number):
         raise ValueError("JSON canonicalization rejects NaN and Infinity.")
-    if number == 0:
-        return "0"
-    sign = "-" if math.copysign(1.0, number) < 0 else ""
-    absolute = abs(number)
-    if absolute >= 1e21 or (absolute != 0 and absolute < 1e-6):
-        return sign + _scientific(absolute)
-    text = format(absolute, ".16f").rstrip("0").rstrip(".")
-    if not text or text == "0":
-        return "0"
-    return sign + text
+    return _es6_number(float(number))
 
 
-def _scientific(absolute: float) -> str:
-    mantissa, exponent = f"{absolute:.16e}".split("e")
-    digits = mantissa.rstrip("0").rstrip(".")
-    exp = int(exponent)
-    return f"{digits}e{exp:+d}".replace("e+", "e+")
+def _es6_number(value: float) -> str:
+    """Serialize one finite float the way ECMAScript ``JSON.stringify`` does."""
+
+    if value == 0.0:
+        return "0"
+    text = str(value)
+    if "n" in text or "N" in text:
+        raise ValueError(f"non-finite number {value!r}")
+    sign = ""
+    if text[0] == "-":
+        sign = "-"
+        text = text[1:]
+    exp_val = 0
+    exp_str = ""
+    marker = text.find("e")
+    if marker == -1:
+        marker = text.find("E")
+    if marker > 0:
+        matched = _EXPONENT.fullmatch(text[marker:].lower())
+        if matched is None:
+            raise ValueError(f"unreadable exponent in {value!r}")
+        exp_sign, digits = matched.group(1), matched.group(2)
+        exp_val = int(exp_sign + digits)
+        exp_str = f"e{exp_sign}{int(digits)}"
+        text = text[:marker]
+    first = text
+    last = ""
+    dot = ""
+    if "." in text:
+        first, last = text.split(".", 1)
+        dot = "."
+    if last == "0":
+        dot = ""
+        last = ""
+    if 0 < exp_val < 21:
+        first = first + last
+        remaining = exp_val - len(first)
+        zeros = 0
+        while remaining >= 0:
+            remaining -= 1
+            zeros += 1
+        first += "0" * zeros
+        last = ""
+        dot = ""
+        exp_str = ""
+    elif -7 < exp_val < 0:
+        last = first + last
+        first = "0"
+        dot = "."
+        exp_str = ""
+        cursor = exp_val
+        while cursor < -1:
+            cursor += 1
+            last = "0" + last
+    return sign + first + dot + last + exp_str

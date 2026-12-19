@@ -19,12 +19,14 @@ from xml.sax.saxutils import escape, quoteattr
 from bible_mag import __version__
 from bible_mag.blocks import Graphic, Note, Prose, Takeaways, Verse, WordCards
 from bible_mag.errors import ProjectError
-from bible_mag.load import Project, _escapes_book_root
+from bible_mag.load import Project, book_resource_status
 from bible_mag.markdown_render import render_markdown
 from bible_mag.preflight import atomic_publish, preflight
 from bible_mag.repro import source_stamp, zip_date_time
-from bible_mag.sanitize import strip_unsafe_html
+from bible_mag.sanitize import sanitize_svg, strip_unsafe_html
 from bible_mag.themes import NAVY_GOLD, Theme
+
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 _XHTML_NS = "http://www.w3.org/1999/xhtml"
 _EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -137,16 +139,25 @@ def _slug_heading(text: str) -> str:
     return slug or "section"
 
 
-def _unique_heading_id(text: str, used: set[str]) -> str:
+def _unique_heading_id(text: str, used: set[str], cursors: dict[str, int]) -> str:
+    """Return a unique heading id, remembering the next suffix for `slug`.
+
+    A chapter that repeats one heading many times used to scan from ``-2``
+    on every call. `cursors` stores the next suffix so each repeat is O(1)
+    when the suffix is free.
+    """
+
     slug = _slug_heading(text)
     if slug not in used:
         used.add(slug)
+        cursors[slug] = 2
         return slug
-    number = 2
+    number = cursors.get(slug, 2)
     while f"{slug}-{number}" in used:
         number += 1
     ident = f"{slug}-{number}"
     used.add(ident)
+    cursors[slug] = number + 1
     return ident
 
 
@@ -183,10 +194,11 @@ def _link_index(project: Project) -> _LinkIndex:
     chapters: list[_ChapterTarget] = []
     for index, chapter in enumerate(project.chapters, start=1):
         used: set[str] = set()
+        cursors: dict[str, int] = {}
         anchor_ids: list[str] = []
         for source in _prose_sources(chapter):
             for title in heading_titles(source):
-                anchor_ids.append(_unique_heading_id(title, used))
+                anchor_ids.append(_unique_heading_id(title, used, cursors))
         chapters.append(
             _ChapterTarget(
                 filename=f"chapter-{index:02d}.xhtml",
@@ -202,7 +214,7 @@ def _link_index(project: Project) -> _LinkIndex:
 class _ImageBin:
     """Local Markdown images copied into the EPUB."""
 
-    items: list[tuple[str, str, bytes, str]] = field(default_factory=list)
+    items: list[tuple[str, str, Path, str]] = field(default_factory=list)
     by_source: dict[str, str] = field(default_factory=dict)
     used_names: set[str] = field(default_factory=set)
 
@@ -226,11 +238,7 @@ class _ImageBin:
             number += 1
         self.used_names.add(filename)
         href = f"images/{filename}"
-        try:
-            data = source.read_bytes()
-        except OSError as exc:
-            raise ProjectError(f"Could not read image {source}: {exc}") from exc
-        self.items.append((href, media, data, properties))
+        self.items.append((href, media, source, properties))
         self.by_source[key] = href
         return href
 
@@ -250,60 +258,11 @@ def export_project_to_epub(
         raise ProjectError("Cannot export EPUB 3: the book has no chapters.")
 
     output = Path(output)
-    language = project.book.language or "en"
-    images = _ImageBin()
-    _add_cover_image(project, images)
-    index = _link_index(project)
-    chapters: list[tuple[str, str, str]] = []
-    for number, (chapter, target) in enumerate(zip(project.chapters, index.chapters), start=1):
-        chapters.append(
-            (
-                target.filename,
-                target.title,
-                _chapter_document(
-                    chapter,
-                    number,
-                    language,
-                    target,
-                    index,
-                    images,
-                    book_root=project.book.root,
-                ),
-            )
-        )
 
-    nav_name = "nav.xhtml"
-    cover_name = "cover.xhtml"
-    css_name = "styles.css"
-    opf_name = "content.opf"
-    listed = [(name, title) for name, title, _doc in chapters]
-    documents = [
-        (f"OEBPS/{cover_name}", _cover_document(project, images)),
-        (f"OEBPS/{nav_name}", _nav_document(project, listed, images)),
-        (f"OEBPS/{css_name}", _stylesheet(project)),
-        *[(f"OEBPS/{name}", document) for name, _title, document in chapters],
-    ]
-    for name, document in documents:
-        _assert_well_formed(name, document)
-    files: list[tuple[str, bytes]] = [(name, document.encode("utf-8")) for name, document in documents]
-    files.extend((f"OEBPS/{href}", data) for href, _media, data, _properties in images.items)
-    opf = _package_document(
-        project,
-        nav_name=nav_name,
-        cover_name=cover_name,
-        css_name=css_name,
-        chapters=listed,
-        images=images,
-    )
-    _assert_well_formed(f"OEBPS/{opf_name}", opf)
+    def publish(temporary: Path) -> None:
+        _write_epub_stream(temporary, project)
 
-    entries = [
-        ("mimetype", b"application/epub+zip", zipfile.ZIP_STORED),
-        ("META-INF/container.xml", _container_document().encode("utf-8"), zipfile.ZIP_DEFLATED),
-        (f"OEBPS/{opf_name}", opf.encode("utf-8"), zipfile.ZIP_DEFLATED),
-        *[(name, data, zipfile.ZIP_DEFLATED) for name, data in files],
-    ]
-    atomic_publish(output, lambda temporary: _write_epub(temporary, entries))
+    atomic_publish(output, publish)
     return output
 
 
@@ -318,22 +277,103 @@ def _assert_well_formed(name: str, document: str) -> None:
         raise ProjectError(f"{name} is not well-formed XML: {exc}") from exc
 
 
-def _write_epub(path: Path, entries: list[tuple[str, bytes, int]]) -> None:
-    """Write `entries` in order. The first entry is stored uncompressed."""
+def _write_epub_stream(path: Path, project: Project) -> None:
+    """Write the EPUB, streaming each chapter and image into the archive.
 
-    if not entries or entries[0][0] != "mimetype" or entries[0][2] != zipfile.ZIP_STORED:
-        raise ProjectError("EPUB archive must start with an uncompressed mimetype entry.")
+    The package document is written after the chapters because their image
+    list is known only once each chapter has been rendered. ``mimetype`` is
+    still the first entry. ``atomic_publish`` swaps the finished file into
+    place, so a failure leaves any previous archive untouched.
+    """
+
+    language = project.book.language or "en"
+    images = _ImageBin()
+    _add_cover_image(project, images)
+    index = _link_index(project)
+    nav_name = "nav.xhtml"
+    cover_name = "cover.xhtml"
+    css_name = "styles.css"
+    opf_name = "content.opf"
     stamp = zip_date_time()
+    listed: list[tuple[str, str]] = []
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for name, data, method in entries:
-            info = zipfile.ZipInfo(filename=name, date_time=stamp)
-            info.compress_type = method
-            info.external_attr = 0o644 << 16
-            info.extra = b""
-            info.file_size = len(data)
-            info.create_system = 0
-            info.flag_bits = 0x800 if method == zipfile.ZIP_DEFLATED else 0
-            archive.writestr(info, data)
+        _put(archive, "mimetype", b"application/epub+zip", zipfile.ZIP_STORED, stamp)
+        _put(
+            archive,
+            "META-INF/container.xml",
+            _container_document().encode("utf-8"),
+            zipfile.ZIP_DEFLATED,
+            stamp,
+        )
+        _put_xml(archive, f"OEBPS/{cover_name}", _cover_document(project, images), stamp)
+        _put_xml(archive, f"OEBPS/{css_name}", _stylesheet(project), stamp)
+        for number, (chapter, target) in enumerate(zip(project.chapters, index.chapters), start=1):
+            document = _chapter_document(
+                chapter,
+                number,
+                language,
+                target,
+                index,
+                images,
+                book_root=project.book.root,
+            )
+            _put_xml(archive, f"OEBPS/{target.filename}", document, stamp)
+            listed.append((target.filename, target.title))
+        _put_xml(archive, f"OEBPS/{nav_name}", _nav_document(project, listed, images), stamp)
+        for href, _media, source, _properties in images.items:
+            _put(archive, f"OEBPS/{href}", _read_image(source), zipfile.ZIP_DEFLATED, stamp)
+        opf = _package_document(
+            project,
+            nav_name=nav_name,
+            cover_name=cover_name,
+            css_name=css_name,
+            chapters=listed,
+            images=images,
+        )
+        _put_xml(archive, f"OEBPS/{opf_name}", opf, stamp)
+
+
+def _put_xml(archive: zipfile.ZipFile, name: str, document: str, stamp: tuple[int, ...]) -> None:
+    _assert_well_formed(name, document)
+    _put(archive, name, document.encode("utf-8"), zipfile.ZIP_DEFLATED, stamp)
+
+
+def _put(
+    archive: zipfile.ZipFile,
+    name: str,
+    data: bytes,
+    method: int,
+    stamp: tuple[int, ...],
+) -> None:
+    if name != "mimetype" and (name.startswith("/") or ".." in PurePosixPath(name).parts):
+        raise ProjectError(f"EPUB member {name!r} is not a relative path inside the archive.")
+    info = zipfile.ZipInfo(filename=name, date_time=stamp)
+    info.compress_type = method
+    info.external_attr = 0o644 << 16
+    info.extra = b""
+    info.file_size = len(data)
+    info.create_system = 0
+    info.flag_bits = 0x800 if method == zipfile.ZIP_DEFLATED else 0
+    archive.writestr(info, data)
+
+
+def _read_image(source: Path) -> bytes:
+    try:
+        size = source.stat().st_size
+    except OSError as exc:
+        raise ProjectError(f"Could not read image {source}: {exc}") from exc
+    if size > _MAX_IMAGE_BYTES:
+        raise ProjectError(f"Image {source.name} exceeds the {_MAX_IMAGE_BYTES} byte cap.")
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise ProjectError(f"Could not read image {source}: {exc}") from exc
+    if source.suffix.lower() == ".svg":
+        try:
+            return sanitize_svg(data)
+        except ValueError as exc:
+            raise ProjectError(f"Image {source.name} is not a safe SVG: {exc}") from exc
+    return data
 
 
 def _container_document() -> str:
@@ -418,7 +458,7 @@ def _package_document(
         manifest.append(
             f'<item id="img-{index:02d}" href="{escape(href)}" media-type="{escape(media)}"{extra}/>'
         )
-    spine = ['<itemref idref="nav"/>']
+    spine = ['<itemref idref="cover" linear="no"/>', '<itemref idref="nav"/>']
     for index, (filename, _title) in enumerate(chapters, start=1):
         item_id = f"chap-{index:02d}"
         manifest.append(
@@ -446,8 +486,15 @@ def _package_document(
 
 
 def _book_uuid(project: Project) -> uuid.UUID:
+    """UUIDv5 of the book's identity fields.
+
+    The directory that holds the book is not part of the seed, so two copies
+    of the same book produce the same identifier. An explicit ``identifier``
+    in book.yaml is used by the package document instead of this value.
+    """
+
     book = project.book
-    seed = "\n".join((book.title, book.subtitle, book.path.as_posix()))
+    seed = "\n".join((book.title, book.subtitle, book.edition, book.language or "en"))
     return uuid.uuid5(uuid.NAMESPACE_URL, _EPUB_UUID_URL + seed)
 
 
@@ -533,11 +580,10 @@ def _add_cover_image(project: Project, images: _ImageBin) -> None:
     cover = (project.book.cover or "").strip()
     if not cover:
         return
-    path = Path(cover)
-    absolute = path if path.is_absolute() else project.book.root / path
-    if not absolute.is_file() or _escapes_book_root(path, project.book.root):
+    status, resolved = book_resource_status(Path(cover), project.book.root)
+    if status != "ok" or resolved is None:
         raise ProjectError(f"Cover image not found: {cover}")
-    images.add(absolute, properties="cover-image")
+    images.add(resolved, properties="cover-image")
 
 
 def _chapter_document(
@@ -709,6 +755,7 @@ def prose_to_xhtml(
         )
     elif anchors is not None:
         context.anchors = anchors
+    _reject_remote_markdown_images(markdown or "")
     rendered = render_markdown(markdown or "", xhtml=True)
     if not rendered.strip():
         return ""
@@ -759,6 +806,27 @@ def _rewrite_tree(parent: ET.Element, context: _RenderContext) -> None:
             _rewrite_image(parent, child, context)
 
 
+_REMOTE_IMAGE = re.compile(
+    r"(?:!\[[^\]]*\]\(\s*|<img\b[^>]*\bsrc\s*=\s*[\"']?\s*)(https?://[^)\"'\s>]+)",
+    re.IGNORECASE,
+)
+
+
+def _reject_remote_image(src: str) -> None:
+    cleaned = (src or "").strip()
+    if cleaned.lower().startswith(("http://", "https://")):
+        raise ProjectError(
+            f"Remote image {cleaned!r} is not allowed. "
+            "EPUB 3 cannot ship an unmanifested network image."
+        )
+
+
+def _reject_remote_markdown_images(markdown: str) -> None:
+    match = _REMOTE_IMAGE.search(markdown or "")
+    if match:
+        _reject_remote_image(match.group(1))
+
+
 def _rewrite_image(parent: ET.Element, child: ET.Element, context: _RenderContext) -> None:
     src = (child.get("src") or "").strip()
     alt = (child.get("alt") or "").strip()
@@ -766,10 +834,7 @@ def _rewrite_image(parent: ET.Element, child: ET.Element, context: _RenderContex
         raise ProjectError(
             f"Markdown image {src or '(missing source)'!r} needs non-empty alt text."
         )
-    lowered = src.lower()
-    if lowered.startswith(("http://", "https://")):
-        child.set("alt", alt)
-        return
+    _reject_remote_image(src)
     source = _locate_image(src, context.base_dir, context.book_root)
     child.set("src", context.images.add(source))
     child.set("alt", alt)
@@ -778,11 +843,15 @@ def _rewrite_image(parent: ET.Element, child: ET.Element, context: _RenderContex
 def _locate_image(src: str, base_dir: Path, book_root: Path) -> Path:
     raw = Path(src)
     candidates = [raw] if raw.is_absolute() else [base_dir / raw, book_root / raw]
+    saw_escape = False
     for candidate in candidates:
-        if _escapes_book_root(candidate, book_root):
-            continue
-        if candidate.is_file():
-            return candidate
+        status, resolved = book_resource_status(candidate, book_root)
+        if status == "ok" and resolved is not None:
+            return resolved
+        if status == "escape":
+            saw_escape = True
+    if saw_escape:
+        raise ProjectError(f"Markdown image {src!r} resolves outside the book.")
     raise ProjectError(f"Markdown image {src!r} was not found in the book.")
 
 
@@ -838,13 +907,18 @@ def _safe_href(url: str) -> bool:
     return True
 
 
+def _text_direction(language: str) -> str:
+    return "rtl" if (language or "en").lower().startswith(("he", "ar", "fa")) else "ltr"
+
+
 def _xhtml_document(title: str, language: str, body: str) -> str:
     lang = escape(language or "en")
+    direction = _text_direction(language or "en")
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<html "
         f'xmlns="{_XHTML_NS}" xmlns:epub="{_EPUB_NS}" '
-        f'lang="{lang}" xml:lang="{lang}">\n'
+        f'lang="{lang}" xml:lang="{lang}" dir="{direction}">\n'
         "<head>\n"
         '  <meta charset="utf-8"/>\n'
         f"  <title>{escape(title)}</title>\n"

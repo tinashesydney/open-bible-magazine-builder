@@ -7,6 +7,7 @@ working when the Typst CLI and the ``typst`` package are both absent.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import re
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 from html import unescape
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 TYPST_INSTALL_MESSAGE = (
     "Typst is not installed, so the optional Typst renderer cannot run. "
@@ -25,6 +27,23 @@ TYPST_INSTALL_MESSAGE = (
 
 _SKIPPED_BLOCKS = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _TAGS = re.compile(r"</?[A-Za-z][^>]*>")
+
+_DATA_LIMIT = 2 * 1024 * 1024
+_FILE_LIMIT = 8 * 1024 * 1024
+_DATA_TYPES = {"image/png", "image/jpeg", "image/webp"}
+_SUFFIX_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".css": "text/css",
+}
 
 
 class RendererUnavailable(RuntimeError):
@@ -73,7 +92,12 @@ class WeasyPrintRenderer:
                     f"Supported variants: {known}."
                 )
             options["pdf_variant"] = pdf_variant
-        HTML(string=html, base_url=None if base_url is None else str(base_url)).write_pdf(
+        root = None if base_url is None else Path(base_url)
+        HTML(
+            string=html,
+            base_url=None if root is None else str(root),
+            url_fetcher=guarded_url_fetcher(root),
+        ).write_pdf(
             str(output),
             **options,
         )
@@ -116,6 +140,93 @@ class TypstRenderer:
             _compile_typst_cli(source, output)
             return
         output.write_bytes(_compile_typst_package(source))
+
+
+def fetch_publication_url(url: str, book_root: Path | None) -> tuple[bytes, str]:
+    """Load one WeasyPrint resource, or reject it before any network or foreign read.
+
+    ``file:`` URLs must be regular files inside the book root or the bundled
+    font directory, with an allowed extension and a size cap. ``data:`` URLs
+    are png, jpeg, or webp under 2 MiB. ``http:``, ``https:``, and every other
+    scheme are rejected.
+    """
+
+    from bible_mag.css import FONT_DIR
+    from bible_mag.load import book_resource_status
+    from bible_mag.sanitize import sanitize_svg, strip_controls
+
+    cleaned = strip_controls(url)
+    lowered = cleaned.lower()
+    if lowered.startswith(("http:", "https:", "ftp:")):
+        raise ValueError(f"remote URL is not allowed ({cleaned.split(':', 1)[0]})")
+    if lowered.startswith("data:"):
+        return _decode_data_url(cleaned)
+    if not lowered.startswith("file:"):
+        raise ValueError(f"URL scheme is not allowed: {cleaned[:48]!r}")
+    parts = urlsplit(cleaned)
+    target = Path(unquote(parts.path))
+    if book_root is None:
+        status, resolved = book_resource_status(target, FONT_DIR)
+    else:
+        status, resolved = book_resource_status(target, book_root, extra_roots=(FONT_DIR,))
+    if status != "ok" or resolved is None:
+        raise ValueError("file URL is outside the publication roots")
+    mime = _SUFFIX_MIME.get(resolved.suffix.lower())
+    if mime is None:
+        raise ValueError(f"file type {resolved.suffix!r} is not allowed")
+    try:
+        size = resolved.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"could not stat publication file: {exc}") from exc
+    if size > _FILE_LIMIT:
+        raise ValueError("file exceeds the size cap")
+    try:
+        data = resolved.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"could not read publication file: {exc}") from exc
+    if resolved.suffix.lower() == ".svg":
+        try:
+            data = sanitize_svg(data)
+        except ValueError as exc:
+            raise ValueError(f"SVG is not allowed: {exc}") from exc
+    return data, mime
+
+
+def _decode_data_url(url: str) -> tuple[bytes, str]:
+    header, separator, payload = url.partition(",")
+    if not separator or not header.lower().startswith("data:"):
+        raise ValueError("malformed data URL")
+    meta = header[5:]
+    mime = (meta.split(";", 1)[0] or "text/plain").lower()
+    if mime not in _DATA_TYPES:
+        raise ValueError("data URL type is not allowed")
+    if ";base64" in meta.lower():
+        try:
+            data = base64.b64decode(payload, validate=False)
+        except Exception as exc:
+            raise ValueError("invalid data URL") from exc
+    else:
+        data = unquote_to_bytes(payload)
+    if len(data) >= _DATA_LIMIT:
+        raise ValueError("data URL exceeds 2 MiB")
+    return data, mime
+
+
+def guarded_url_fetcher(book_root: Path | None):
+    """WeasyPrint URL fetcher that cannot reach the network or leave the book."""
+
+    from weasyprint.urls import URLFetcher, URLFetcherResponse
+
+    class GuardedURLFetcher(URLFetcher):
+        def __init__(self) -> None:
+            super().__init__(allowed_protocols={"file", "data"}, allow_redirects=False)
+            self.book_root = book_root
+
+        def fetch(self, url, headers=None):  # type: ignore[override]
+            data, mime = fetch_publication_url(url, self.book_root)
+            return URLFetcherResponse(url, data, {"Content-Type": mime})
+
+    return GuardedURLFetcher()
 
 
 def supported_pdf_variants() -> frozenset[str]:
